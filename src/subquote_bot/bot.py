@@ -162,9 +162,13 @@ def build_application(config: BotConfig) -> Application:
             "Provide a bot token via --token, BOT_TOKEN or the bot configuration"
         )
     catalog_config = config.catalog
-    if not catalog_config.upload_chat_id and any(
-        isinstance(q.audio, Path) for q in catalog_config.quotes
-    ):
+    from contextlib import closing
+
+    from subquote_bot.store import open_quote_store
+
+    with closing(open_quote_store(catalog_config)) as store:
+        has_local_audio = store.has_local_audio()
+    if not catalog_config.upload_chat_id and has_local_audio:
         raise ValueError(
             "Local audio requires --upload-chat-id, UPLOAD_CHAT_ID or the upload_chat_id setting"
         )

@@ -1,4 +1,5 @@
 import array
+import hashlib
 import itertools
 import json
 import math
@@ -6,14 +7,17 @@ import shutil
 import subprocess
 import sys
 import wave
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from subquote_bot import preprocess as preprocess_module
 from subquote_bot.bot import build_application
 from subquote_bot.cli import main
 from subquote_bot.config import BotConfig, Quote, load_catalog
 from subquote_bot.preprocess import match_media, preprocess
+from subquote_bot.store import CATALOG_DB_FILENAME, open_quote_store
 
 DIALOGUE_SRT = """1
 00:00:00,200 --> 00:00:00,700
@@ -72,6 +76,30 @@ def audio(tmp_path: Path) -> Path:
     return make_tone_wav(tmp_path / "two tones.wav")
 
 
+def load_all_quotes(config_path: Path) -> list[Quote]:
+    catalog = load_catalog(config_path=config_path)
+    with closing(open_quote_store(catalog)) as store:
+        # Search for ":" matches every quote with a formatted timestamp, or fall back
+        # to fetching sequentially from the SQLite connection when needed.
+        if catalog.quotes_db is None:
+            return list(catalog.quotes)
+        items: list[Quote] = []
+        offset = ""
+        while True:
+            page, offset = store.search(":", offset, 100)
+            items.extend(item.quote for item in page)
+            if not offset:
+                break
+        return items
+
+
+def assert_sharded_clip(clip: Path, root: Path, extension: str) -> str:
+    digest = hashlib.sha256(clip.read_bytes()).hexdigest()
+    expected = (root / "clips" / digest[:2] / f"{digest}{extension}").resolve()
+    assert clip.resolve() == expected
+    return digest
+
+
 def check_clip(path: Path, duration: float, frequency: int) -> None:
     pcm = subprocess.check_output(
         [
@@ -119,62 +147,57 @@ def test_preprocess_default_voice(
     main()
     path = output / "config.json"
     raw = json.loads(path.read_text(encoding="utf-8"))
-    assert raw["audio_mode"] == "voice"
-    assert [entry["audio"] for entry in raw["quotes"]] == [
-        "clips/000001.ogg",
-        "clips/000002.ogg",
-    ]
-    assert raw["quotes"][0]["work"] == "two tones"
-    assert raw["quotes"][0]["timestamp"] == "00:00:00"
-    assert raw["quotes"][1]["timestamp"] == "00:00:01"
-    assert "episode" not in raw["quotes"][0]
+    assert raw == {"quotes_db": CATALOG_DB_FILENAME}
+    assert (output / CATALOG_DB_FILENAME).is_file()
     assert "secret" not in path.read_text()
     assert "-1009999999999" not in path.read_text()
+
     catalog = load_catalog(config_path=path)
     with pytest.raises(ValueError, match="upload_chat_id"):
         build_application(BotConfig("test", "test-token", catalog))
-    clips = sorted((output / "clips").glob("*.ogg"))
-    assert catalog.quotes == (
-        Quote(
-            "Le café est ouvert.",
-            clips[0].resolve(),
-            "voice",
-            work="two tones",
-            timestamp="00:00:00",
-        ),
-        Quote(
-            "もうすぐ 雨が降るよ。",
-            clips[1].resolve(),
-            "voice",
-            work="two tones",
-            timestamp="00:00:01",
-        ),
-    )
-    check_clip(clips[0], 0.5, 440)
-    check_clip(clips[1], 0.8, 880)
-    with pytest.raises(ValueError, match="empty output"):
-        preprocess(subtitles=dialogue_srt, media=audio, output=output)
+
+    quotes = load_all_quotes(path)
+    assert len(quotes) == 2
+    assert quotes[0].text == "Le café est ouvert."
+    assert quotes[0].work == "two tones"
+    assert quotes[0].episode is None
+    assert quotes[0].timestamp == "00:00:00"
+    assert quotes[0].audio_mode == "voice"
+    assert isinstance(quotes[0].audio, Path)
+    digest0 = assert_sharded_clip(quotes[0].audio, output, ".ogg")
+    assert quotes[0].audio_digest == digest0
+
+    assert quotes[1].text == "もうすぐ 雨が降るよ。"
+    assert quotes[1].work == "two tones"
+    assert quotes[1].timestamp == "00:00:01"
+    assert quotes[1].audio_mode == "voice"
+    assert isinstance(quotes[1].audio, Path)
+    digest1 = assert_sharded_clip(quotes[1].audio, output, ".ogg")
+    assert quotes[1].audio_digest == digest1
+
+    check_clip(quotes[0].audio, 0.5, 440)
+    check_clip(quotes[1].audio, 0.8, 880)
 
     # Moving the generated directory keeps relative paths working.
     relocated = tmp_path / "portable bundle"
     output.rename(relocated)
-    relocated_config = load_catalog(config_path=relocated / "config.json")
-    assert relocated_config.quotes == (
+    relocated_quotes = load_all_quotes(relocated / "config.json")
+    assert relocated_quotes == [
         Quote(
             "Le café est ouvert.",
-            (relocated / "clips/000001.ogg").resolve(),
+            (relocated / "clips" / digest0[:2] / f"{digest0}.ogg").resolve(),
             "voice",
             work="two tones",
             timestamp="00:00:00",
         ),
         Quote(
             "もうすぐ 雨が降るよ。",
-            (relocated / "clips/000002.ogg").resolve(),
+            (relocated / "clips" / digest1[:2] / f"{digest1}.ogg").resolve(),
             "voice",
             work="two tones",
             timestamp="00:00:01",
         ),
-    )
+    ]
 
 
 def test_preprocess_audio_mode_mp3(
@@ -199,28 +222,16 @@ def test_preprocess_audio_mode_mp3(
     )
     main()
     path = output / "config.json"
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    assert raw["audio_mode"] == "audio"
-    clips = sorted((output / "clips").glob("*.mp3"))
-    config = load_catalog(config_path=path)
-    assert config.quotes == (
-        Quote(
-            "Le café est ouvert.",
-            clips[0],
-            "audio",
-            work="two tones",
-            timestamp="00:00:00",
-        ),
-        Quote(
-            "もうすぐ 雨が降るよ。",
-            clips[1],
-            "audio",
-            work="two tones",
-            timestamp="00:00:01",
-        ),
-    )
-    check_clip(clips[0], 0.5, 440)
-    check_clip(clips[1], 0.8, 880)
+    quotes = load_all_quotes(path)
+    assert len(quotes) == 2
+    assert isinstance(quotes[0].audio, Path)
+    assert isinstance(quotes[1].audio, Path)
+    assert quotes[0].audio_mode == "audio"
+    assert quotes[1].audio_mode == "audio"
+    assert_sharded_clip(quotes[0].audio, output, ".mp3")
+    assert_sharded_clip(quotes[1].audio, output, ".mp3")
+    check_clip(quotes[0].audio, 0.5, 440)
+    check_clip(quotes[1].audio, 0.8, 880)
 
 
 def test_preprocess_video_second_track_and_public_urls(
@@ -263,44 +274,116 @@ def test_preprocess_video_second_track_and_public_urls(
         output=output,
         audio_track=1,
     )
-    assert load_catalog(config_path=path).quotes == (
-        Quote(
-            "Доброе утро!",
-            (output / "clips/000001.ogg").resolve(),
-            "voice",
-            work="episode",
-            timestamp="00:00:00",
-        ),
-        Quote(
-            "أهلاً بالعالم",
-            (output / "clips/000002.ogg").resolve(),
-            "voice",
-            work="episode",
-            timestamp="00:00:01",
-        ),
-    )
-    check_clip(output / "clips/000002.ogg", 0.8, 880)
+    quotes = load_all_quotes(path)
+    assert [q.text for q in quotes] == ["Доброе утро!", "أهلاً بالعالم"]
+    assert isinstance(quotes[0].audio, Path)
+    assert isinstance(quotes[1].audio, Path)
+    digest0 = assert_sharded_clip(quotes[0].audio, output, ".ogg")
+    digest1 = assert_sharded_clip(quotes[1].audio, output, ".ogg")
+    check_clip(quotes[1].audio, 0.8, 880)
 
     # Hosting the clips later only requires adding url_prefix to the catalog.
     raw = json.loads(path.read_text(encoding="utf-8"))
     raw["url_prefix"] = "https://example.org/series/"
     path.write_text(json.dumps(raw), encoding="utf-8")
-    assert load_catalog(config_path=path).quotes == (
+    assert load_all_quotes(path) == [
         Quote(
             "Доброе утро!",
-            "https://example.org/series/clips/000001.ogg",
+            f"https://example.org/series/clips/{digest0[:2]}/{digest0}.ogg",
             "voice",
             work="episode",
             timestamp="00:00:00",
         ),
         Quote(
             "أهلاً بالعالم",
-            "https://example.org/series/clips/000002.ogg",
+            f"https://example.org/series/clips/{digest1[:2]}/{digest1}.ogg",
             "voice",
             work="episode",
             timestamp="00:00:01",
         ),
+    ]
+
+
+def test_preprocess_deterministic_bitexact_and_incremental_updates(
+    audio: Path, dialogue_srt: Path, tmp_path: Path, monkeypatch
+):
+    out_a = tmp_path / "out_a"
+    out_b = tmp_path / "out_b"
+    cfg_a = preprocess(subtitles=dialogue_srt, media=audio, output=out_a)
+    cfg_b = preprocess(subtitles=dialogue_srt, media=audio, output=out_b)
+
+    quotes_a = load_all_quotes(cfg_a)
+    quotes_b = load_all_quotes(cfg_b)
+    assert [q.audio_digest for q in quotes_a] == [q.audio_digest for q in quotes_b]
+
+    # User customizes config.json; incremental runs must preserve those settings.
+    raw = json.loads(cfg_a.read_text(encoding="utf-8"))
+    raw["page_size"] = 15
+    raw["show_source_in_message"] = True
+    cfg_a.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+
+    # Re-running on unchanged inputs skips completely without calling FFmpeg.
+    extract_calls = 0
+    real_extract = preprocess_module.extract_clip
+
+    def spy_extract(*args, **kwargs):
+        nonlocal extract_calls
+        extract_calls += 1
+        return real_extract(*args, **kwargs)
+
+    monkeypatch.setattr(preprocess_module, "extract_clip", spy_extract)
+    preprocess(subtitles=dialogue_srt, media=audio, output=out_a)
+    assert extract_calls == 0
+
+    # Editing subtitle text while keeping timestamps reuses existing clips (0 FFmpeg calls).
+    dialogue_srt.write_text(
+        DIALOGUE_SRT.replace("Le café est ouvert.", "Le café est fermé."),
+        encoding="utf-8",
     )
+    preprocess(subtitles=dialogue_srt, media=audio, output=out_a)
+    assert extract_calls == 0
+    updated = load_all_quotes(cfg_a)
+    assert [q.text for q in updated] == ["Le café est fermé.", "もうすぐ 雨が降るよ。"]
+    assert updated[0].audio_digest == quotes_a[0].audio_digest
+
+    # Overriding --work updates metadata while still reusing clips.
+    preprocess(subtitles=dialogue_srt, media=audio, output=out_a, work="咖啡馆")
+    assert extract_calls == 0
+    reworked = load_all_quotes(cfg_a)
+    assert [q.work for q in reworked] == ["咖啡馆", "咖啡馆"]
+
+    # --force re-extracts clips even when inputs are unchanged, and --workers works.
+    preprocess(
+        subtitles=dialogue_srt,
+        media=audio,
+        output=out_a,
+        work="咖啡馆",
+        force=True,
+        workers=2,
+    )
+    assert extract_calls == 2
+
+    # Appending another subtitle file adds to the same catalog and keeps config.json edits.
+    extra = tmp_path / "extra.srt"
+    extra.write_text("1\n00:00:00,200 --> 00:00:00,500\nExtra line\n", encoding="utf-8")
+    preprocess(subtitles=extra, output=out_a, work="番剧B")
+    final_quotes = load_all_quotes(cfg_a)
+    assert len(final_quotes) == 3
+    assert final_quotes[-1].work == "番剧B"
+    assert final_quotes[-1].audio is None
+    final_raw = json.loads(cfg_a.read_text(encoding="utf-8"))
+    assert final_raw["page_size"] == 15
+    assert final_raw["show_source_in_message"] is True
+
+
+def test_preprocess_rejects_legacy_non_db_output_dir(
+    dialogue_srt: Path, tmp_path: Path
+):
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    (legacy / "config.json").write_text('{"quotes": ["old"]}', encoding="utf-8")
+    with pytest.raises(ValueError, match=CATALOG_DB_FILENAME):
+        preprocess(subtitles=dialogue_srt, output=legacy)
 
 
 def test_preprocess_lrc_with_bilingual_and_open_end(audio: Path, tmp_path: Path):
@@ -315,26 +398,12 @@ def test_preprocess_lrc_with_bilingual_and_open_end(audio: Path, tmp_path: Path)
     )
     output = tmp_path / "lrc-out"
     config_path = preprocess(subtitles=lrc, media=audio, output=output)
-    config = load_catalog(config_path=config_path)
-    clips = sorted((output / "clips").glob("*.ogg"))
-    assert config.quotes == (
-        Quote(
-            "First line 第一句",
-            clips[0],
-            "voice",
-            work="two tones",
-            timestamp="00:00:00",
-        ),
-        Quote(
-            "Last line to EOF",
-            clips[1],
-            "voice",
-            work="two tones",
-            timestamp="00:00:01",
-        ),
-    )
-    check_clip(clips[0], 0.7, 440)
-    check_clip(clips[1], 0.8, 880)
+    quotes = load_all_quotes(config_path)
+    assert [q.text for q in quotes] == ["First line 第一句", "Last line to EOF"]
+    assert isinstance(quotes[0].audio, Path)
+    assert isinstance(quotes[1].audio, Path)
+    check_clip(quotes[0].audio, 0.7, 440)
+    check_clip(quotes[1].audio, 0.8, 880)
 
 
 def test_preprocess_multiple_subtitles_auto_match(tmp_path: Path):
@@ -352,29 +421,16 @@ def test_preprocess_multiple_subtitles_auto_match(tmp_path: Path):
 
     output = tmp_path / "combined"
     config_path = preprocess(subtitles=[sub1, sub2], output=output)
-    config = load_catalog(config_path=config_path)
-    clips = sorted((output / "clips").glob("*.ogg"))
-    assert len(clips) == 2
-    assert config.quotes == (
-        Quote(
-            "Episode one",
-            clips[0],
-            "voice",
-            work="Show",
-            episode="E01",
-            timestamp="00:00:00",
-        ),
-        Quote(
-            "Episode two",
-            clips[1],
-            "voice",
-            work="Show",
-            episode="E02",
-            timestamp="00:00:00",
-        ),
-    )
-    check_clip(clips[0], 0.5, 440)
-    check_clip(clips[1], 0.6, 880)
+    quotes = load_all_quotes(config_path)
+    assert len(quotes) == 2
+    assert [(q.text, q.work, q.episode, q.timestamp) for q in quotes] == [
+        ("Episode one", "Show", "E01", "00:00:00"),
+        ("Episode two", "Show", "E02", "00:00:00"),
+    ]
+    assert isinstance(quotes[0].audio, Path)
+    assert isinstance(quotes[1].audio, Path)
+    check_clip(quotes[0].audio, 0.5, 440)
+    check_clip(quotes[1].audio, 0.6, 880)
 
     # Also verify matching when subtitles and media live in separate directories.
     sub_dir = tmp_path / "subs"
@@ -390,8 +446,7 @@ def test_preprocess_multiple_subtitles_auto_match(tmp_path: Path):
         subtitles=[moved1, moved2], media=media_dir, output=output_dir_match
     )
     assert [
-        (q.text, q.work, q.episode, q.timestamp)
-        for q in load_catalog(config_path=config_path_2).quotes
+        (q.text, q.work, q.episode, q.timestamp) for q in load_all_quotes(config_path_2)
     ] == [
         ("Episode one", "Show", "E01", "00:00:00"),
         ("Episode two", "Show", "E02", "00:00:00"),
@@ -404,17 +459,8 @@ def test_preprocess_extracts_work_episode_and_timestamp(tmp_path: Path):
     output = tmp_path / "metadata"
     config_path = preprocess(subtitles=subtitle, output=output)
     raw = json.loads(config_path.read_text(encoding="utf-8"))
-    assert raw == {
-        "quotes": [
-            {
-                "text": "A line",
-                "work": "Show",
-                "episode": "S01E02",
-                "timestamp": "00:01:02",
-            }
-        ]
-    }
-    quote = load_catalog(config_path=config_path).quotes[0]
+    assert raw == {"quotes_db": CATALOG_DB_FILENAME}
+    (quote,) = load_all_quotes(config_path)
     assert quote.display_text == "A line\n\nShow · S01E02 · 00:01:02"
 
 
@@ -440,8 +486,8 @@ def test_preprocess_guessit_keeps_title_numbers_out_of_episodes(
     subtitle = tmp_path / filename
     subtitle.write_text(DIALOGUE_ASS, encoding="utf-8")
     config_path = preprocess(subtitles=subtitle, output=tmp_path / "out")
-    raw = json.loads(config_path.read_text(encoding="utf-8"))
-    assert [(entry["work"], entry["episode"]) for entry in raw["quotes"]] == [
+    quotes = load_all_quotes(config_path)
+    assert [(q.work, q.episode) for q in quotes] == [
         (work, episode),
         (work, episode),
     ]
@@ -522,9 +568,10 @@ def test_repeated_dialogue_and_runtime_upload_chat_id(audio: Path, tmp_path: Pat
     )
     config = preprocess(media=audio, subtitles=path, output=tmp_path / "output")
     catalog = load_catalog(config_path=config)
+    quotes = load_all_quotes(config)
     assert catalog.upload_chat_id is None
-    assert [q.text for q in catalog.quotes] == ["Yes", "Yes"]
-    assert catalog.quotes[0].audio != catalog.quotes[1].audio
+    assert [q.text for q in quotes] == ["Yes", "Yes"]
+    assert quotes[0].audio != quotes[1].audio
     assert (
         load_catalog(config_path=config, upload_chat_id="@newchat").upload_chat_id
         == "@newchat"
@@ -556,19 +603,14 @@ def test_preprocess_skips_invalid_time_ranges_and_filters_styles(
         )
     assert "skipping cue 1 with invalid time range" in caplog.text
     assert "skipping cue 3 with invalid time range" in caplog.text
-    config = load_catalog(config_path=config_path)
-    clips = sorted((output / "clips").glob("*.ogg"))
-    assert len(clips) == 1
-    assert config.quotes == (
-        Quote(
-            "Valid line",
-            clips[0],
-            "voice",
-            work="two tones",
-            timestamp="00:00:00",
-        ),
-    )
-    check_clip(clips[0], 0.5, 440)
+    quotes = load_all_quotes(config_path)
+    assert len(quotes) == 1
+    assert isinstance(quotes[0].audio, Path)
+    assert quotes[0].text == "Valid line"
+    assert quotes[0].work == "two tones"
+    assert quotes[0].timestamp == "00:00:00"
+    assert_sharded_clip(quotes[0].audio, output, ".ogg")
+    check_clip(quotes[0].audio, 0.5, 440)
 
     # All-invalid cues fail cleanly without creating output.
     bad = tmp_path / "all-bad.srt"
@@ -618,12 +660,10 @@ def test_preprocess_missing_media_falls_back_to_text(
     assert "skipping cue 1 with invalid time range" in caplog.text
     assert not (output / "clips").exists()
     raw = json.loads((output / "config.json").read_text(encoding="utf-8"))
-    assert raw == {
-        "quotes": [{"text": "Pure text quote", "work": "only", "timestamp": "00:00:01"}]
-    }
-    assert load_catalog(config_path=output / "config.json").quotes == (
+    assert raw == {"quotes_db": CATALOG_DB_FILENAME}
+    assert load_all_quotes(output / "config.json") == [
         Quote("Pure text quote", work="only", timestamp="00:00:01"),
-    )
+    ]
 
     # Explicit --media stays strict when no matching file exists.
     media_dir = tmp_path / "media"
@@ -646,15 +686,17 @@ def test_preprocess_mixed_media_and_text_only(tmp_path: Path, caplog):
     with caplog.at_level("WARNING"):
         config_path = preprocess(subtitles=[sub1, sub2], output=output)
     assert "No matching media file found" in caplog.text
-    clips = sorted((output / "clips").glob("*.ogg"))
-    assert len(clips) == 1
-    assert load_catalog(config_path=config_path).quotes == (
+    quotes = load_all_quotes(config_path)
+    assert len(quotes) == 2
+    assert isinstance(quotes[0].audio, Path)
+    assert_sharded_clip(quotes[0].audio, output, ".ogg")
+    assert quotes == [
         Quote(
             "Has audio",
-            clips[0],
+            quotes[0].audio,
             "voice",
             episode="E01",
             timestamp="00:00:00",
         ),
         Quote("Text only", episode="E02", timestamp="00:00:00"),
-    )
+    ]

@@ -82,7 +82,8 @@ def create_parser() -> argparse.ArgumentParser:
     )
 
     prepare = commands.add_parser(
-        "preprocess", help="Extract voice/audio clips and write config.json"
+        "preprocess",
+        help="Extract voice/audio clips and populate catalog.sqlite3",
     )
     prepare.add_argument(
         "--subtitles",
@@ -112,7 +113,25 @@ def create_parser() -> argparse.ArgumentParser:
         help="Output format: voice (.ogg Opus) or audio (.mp3) (default: voice)",
     )
     prepare.add_argument(
-        "--output", type=Path, required=True, help="New or empty output directory"
+        "--work",
+        help="Override detected work title for source metadata",
+    )
+    prepare.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-process subtitles even if inputs and options have not changed",
+    )
+    prepare.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Parallel FFmpeg workers for clip extraction (default: 1)",
+    )
+    prepare.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="Output catalog directory (created or updated incrementally)",
     )
     return parser
 
@@ -173,6 +192,9 @@ def run_preprocess(args: argparse.Namespace) -> None:
         include_styles=args.include_style,
         exclude_styles=args.exclude_style,
         audio_mode=args.audio_mode,
+        work=args.work,
+        force=args.force,
+        workers=args.workers,
     )
     print(f"Wrote {path}")
     if (path.parent / "clips").is_dir():

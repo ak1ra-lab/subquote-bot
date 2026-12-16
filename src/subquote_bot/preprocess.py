@@ -1,27 +1,44 @@
-"""Turn subtitle or lyric files and local media into a bot-ready voice/audio catalog."""
+"""Turn subtitle or lyric files and local media into a SQLite-backed quote catalog."""
 
+from __future__ import annotations
+
+import hashlib
 import json
 import logging
+import os
 import re
+import shutil
 import subprocess
+import uuid
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from unicodedata import normalize
 
 from subquote_bot.config import (
     AUDIO_MODE_EXTENSIONS,
     MAX_AUDIO_TEXT_LENGTH,
+    MAX_LOCAL_AUDIO_BYTES,
     MAX_TEXT_LENGTH,
     AudioMode,
-    CatalogSettings,
     format_quote_text,
-    resolve_audio,
+    search_key,
+)
+from subquote_bot.store import (
+    CATALOG_DB_FILENAME,
+    QuoteInput,
+    existing_source_clips,
+    get_source,
+    init_catalog_db,
+    replace_source_quotes,
 )
 from subquote_bot.subtitles import Cue, read_cues
 
 logger = logging.getLogger(__name__)
+
+_FINGERPRINT_SAMPLE_BYTES = 64 * 1024
 
 MEDIA_EXTENSIONS = frozenset(
     {
@@ -163,11 +180,21 @@ def _format_episode_value(value: object) -> str:
 
 @dataclass(frozen=True)
 class PreparedCue:
-    media: Path | None
     cue: Cue
+    timestamp: str
+
+
+@dataclass(frozen=True)
+class PreparedSource:
+    subtitle: Path
+    media: Path | None
+    subtitle_name: str
+    subtitle_sha256: str
+    media_fingerprint: str | None
+    params_hash: str
     work: str | None
     episode: str | None
-    timestamp: str
+    cues: tuple[PreparedCue, ...]
 
 
 def _guess_source_metadata(path: Path) -> tuple[str | None, str | None]:
@@ -316,6 +343,54 @@ def resolve_media_pairs(
     ]
 
 
+def _sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(65536):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _media_fingerprint(path: Path) -> str:
+    """Fast content fingerprint using file size plus first and last 64 KiB."""
+    size = path.stat().st_size
+    hasher = hashlib.sha256()
+    hasher.update(str(size).encode("ascii"))
+    with path.open("rb") as handle:
+        hasher.update(handle.read(_FINGERPRINT_SAMPLE_BYTES))
+        if size > _FINGERPRINT_SAMPLE_BYTES:
+            handle.seek(max(0, size - _FINGERPRINT_SAMPLE_BYTES))
+            hasher.update(handle.read(_FINGERPRINT_SAMPLE_BYTES))
+    return hasher.hexdigest()
+
+
+def _params_hash(
+    *,
+    subtitle_encoding: str | None,
+    include_styles: Sequence[str] | None,
+    exclude_styles: Sequence[str] | None,
+    audio_track: int | None,
+    audio_mode: AudioMode | None,
+    work: str | None,
+    episode: str | None,
+) -> str:
+    payload = {
+        "subtitle_encoding": subtitle_encoding,
+        "include_styles": list(include_styles or ()),
+        "exclude_styles": list(exclude_styles or ()),
+        "audio_track": audio_track,
+        "audio_mode": audio_mode,
+        "work": work,
+        "episode": episode,
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _subtitle_name(subtitle: Path) -> str:
+    return normalize("NFC", subtitle.name)
+
+
 def extract_clip(
     media: Path,
     track: int,
@@ -324,6 +399,7 @@ def extract_clip(
     audio_mode: AudioMode = "voice",
 ) -> None:
     # Seek before decoding so late cues do not require replaying the whole movie.
+    # -bitexact keeps container headers (such as Ogg serial numbers) deterministic.
     command = [
         "ffmpeg",
         "-nostdin",
@@ -348,6 +424,7 @@ def extract_clip(
             "-1",
             "-map_chapters",
             "-1",
+            "-bitexact",
         ]
     )
     if audio_mode == "voice":
@@ -392,6 +469,75 @@ def extract_clip(
         )
 
 
+def _extract_and_store_clip(
+    *,
+    media: Path,
+    audio_track: int,
+    cue: Cue,
+    audio_mode: AudioMode,
+    output_dir: Path,
+    tmp_dir: Path,
+) -> tuple[str, str]:
+    extension = AUDIO_MODE_EXTENSIONS[audio_mode]
+    tmp_path = tmp_dir / f"{uuid.uuid4().hex}{extension}"
+    try:
+        extract_clip(media, audio_track, cue, tmp_path, audio_mode=audio_mode)
+        size = tmp_path.stat().st_size
+        if not 0 < size <= MAX_LOCAL_AUDIO_BYTES:
+            max_mb = MAX_LOCAL_AUDIO_BYTES // (1024 * 1024)
+            raise ValueError(
+                f"Extracted clip must be nonempty and at most {max_mb} MB: {tmp_path}"
+            )
+        digest = _sha256_file(tmp_path)
+        rel_path = f"clips/{digest[:2]}/{digest}{extension}"
+        dest = output_dir / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.is_file() and dest.stat().st_size > 0:
+            tmp_path.unlink(missing_ok=True)
+        else:
+            os.replace(tmp_path, dest)
+        return rel_path, digest
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _validate_output_dir(output: Path) -> None:
+    if not output.exists():
+        return
+    if not output.is_dir():
+        raise ValueError(f"Output path is not a directory: {output}")
+    if not any(output.iterdir()):
+        return
+
+    db_path = output / CATALOG_DB_FILENAME
+    if not db_path.is_file():
+        raise ValueError(
+            f"Output directory is not empty and has no {CATALOG_DB_FILENAME}: {output}"
+        )
+
+    config_path = output / "config.json"
+    if config_path.is_file():
+        try:
+            doc = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid existing config.json in {output}") from exc
+        if not isinstance(doc, dict) or not doc.get("quotes_db"):
+            raise ValueError(
+                f"Existing {config_path} does not use quotes_db; "
+                "choose a new output directory"
+            )
+
+
+def _ensure_catalog_config(output: Path) -> Path:
+    config_path = output / "config.json"
+    if not config_path.exists():
+        data = {"quotes_db": CATALOG_DB_FILENAME}
+        config_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+    return config_path
+
+
 def preprocess(
     *,
     subtitles: Path | Sequence[Path],
@@ -402,21 +548,39 @@ def preprocess(
     include_styles: Sequence[str] | None = None,
     exclude_styles: Sequence[str] | None = None,
     audio_mode: AudioMode = "voice",
+    work: str | None = None,
+    force: bool = False,
+    workers: int = 1,
 ) -> Path:
     if audio_track < 0:
         raise ValueError("--audio-track must be zero or greater")
     if audio_mode not in AUDIO_MODE_EXTENSIONS:
         raise ValueError("audio_mode must be 'voice' or 'audio'")
-    if output.exists() and (not output.is_dir() or any(output.iterdir())):
-        raise ValueError(f"Choose a new or empty output directory: {output}")
+    if workers < 1:
+        raise ValueError("--workers must be 1 or greater")
+    work_override = work.strip() if work is not None else None
+    if work is not None and not work_override:
+        raise ValueError("--work cannot be empty")
+
+    output = output.resolve()
+    _validate_output_dir(output)
 
     subtitle_paths = [subtitles] if isinstance(subtitles, Path) else list(subtitles)
     pairs = resolve_media_pairs(subtitle_paths, media)
 
-    tasks: list[PreparedCue] = []
+    prepared_sources: list[PreparedSource] = []
+    seen_names: set[str] = set()
     for subtitle, media_path in pairs:
         metadata_source = media_path if media_path is not None else subtitle
-        work, episode = _guess_source_metadata(metadata_source)
+        guessed_work, episode = _guess_source_metadata(metadata_source)
+        resolved_work = work_override if work_override is not None else guessed_work
+        name = _subtitle_name(subtitle)
+        if name in seen_names:
+            raise ValueError(
+                f"Duplicate subtitle filename {name!r} in the same preprocess run"
+            )
+        seen_names.add(name)
+
         cues = read_cues(
             subtitle,
             subtitle_encoding,
@@ -425,6 +589,7 @@ def preprocess(
         )
         limit = MAX_AUDIO_TEXT_LENGTH if media_path is not None else MAX_TEXT_LENGTH
         kind = "caption" if media_path is not None else "quote"
+        valid_cues: list[PreparedCue] = []
         for index, cue in enumerate(cues, 1):
             if cue.start < 0 or (cue.end is not None and cue.end <= cue.start):
                 logger.warning(
@@ -437,62 +602,201 @@ def preprocess(
                 continue
             timestamp = format_timestamp(cue.start)
             display_text = format_quote_text(
-                cue.text, work=work, episode=episode, timestamp=timestamp
+                cue.text, work=resolved_work, episode=episode, timestamp=timestamp
             )
             if len(display_text) > limit:
                 raise ValueError(
                     f"{subtitle}: cue {index} exceeds the {limit}-character {kind} limit"
                 )
-            tasks.append(PreparedCue(media_path, cue, work, episode, timestamp))
+            valid_cues.append(PreparedCue(cue, timestamp))
 
-    if not tasks:
+        if not valid_cues:
+            continue
+
+        prepared_sources.append(
+            PreparedSource(
+                subtitle=subtitle,
+                media=media_path,
+                subtitle_name=name,
+                subtitle_sha256=_sha256_file(subtitle),
+                media_fingerprint=(
+                    _media_fingerprint(media_path) if media_path is not None else None
+                ),
+                params_hash=_params_hash(
+                    subtitle_encoding=subtitle_encoding,
+                    include_styles=include_styles,
+                    exclude_styles=exclude_styles,
+                    audio_track=audio_track if media_path is not None else None,
+                    audio_mode=audio_mode if media_path is not None else None,
+                    work=resolved_work,
+                    episode=episode,
+                ),
+                work=resolved_work,
+                episode=episode,
+                cues=tuple(valid_cues),
+            )
+        )
+
+    if not prepared_sources:
         raise ValueError("No valid subtitle cues found")
 
-    total_clips = sum(task.media is not None for task in tasks)
-    settings = CatalogSettings.model_validate(
-        {"audio_mode": audio_mode if total_clips else None}
-    )
-    extension = AUDIO_MODE_EXTENSIONS[audio_mode]
-    output = output.resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    # Publish only a complete set. A failed extraction leaves no partial config or clips.
-    with TemporaryDirectory(dir=output.parent) as temp:
-        staging = Path(temp)
-        clips = staging / "clips"
-        if total_clips:
-            clips.mkdir()
-        quotes: list[dict[str, str]] = []
-        clip_index = 0
-        for task in tasks:
-            entry: dict[str, str] = {"text": task.cue.text}
-            if task.media is not None:
-                clip_index += 1
-                name = f"{clip_index:06}{extension}"
-                extract_clip(
-                    task.media,
-                    audio_track,
-                    task.cue,
-                    clips / name,
-                    audio_mode=audio_mode,
-                )
-                source = f"clips/{name}"
-                resolve_audio(source, settings, base=staging)
-                entry["audio"] = source
-                if clip_index % 50 == 0:
-                    print(f"Extracted {clip_index}/{total_clips} clips", flush=True)
-            if task.work:
-                entry["work"] = task.work
-            if task.episode:
-                entry["episode"] = task.episode
-            entry["timestamp"] = task.timestamp
-            quotes.append(entry)
+    created_output = not output.exists()
+    output.mkdir(parents=True, exist_ok=True)
+    db_path = output / CATALOG_DB_FILENAME
+    tmp_dir = output / "clips" / ".tmp"
+    committed_sources = 0
 
-        data = settings.model_dump(
-            mode="json", exclude_none=True, exclude_defaults=True
-        )
-        data["quotes"] = quotes
-        (staging / "config.json").write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-        staging.rename(output)
-    return output / "config.json"
+    try:
+        with closing(init_catalog_db(db_path)) as conn:
+            for source in prepared_sources:
+                existing = get_source(conn, source.subtitle_name)
+                source_audio_track = audio_track if source.media is not None else None
+                source_audio_mode: AudioMode | None = (
+                    audio_mode if source.media is not None else None
+                )
+                if (
+                    existing is not None
+                    and not force
+                    and existing.subtitle_sha256 == source.subtitle_sha256
+                    and existing.media_fingerprint == source.media_fingerprint
+                    and existing.audio_track == source_audio_track
+                    and existing.audio_mode == source_audio_mode
+                    and existing.params_hash == source.params_hash
+                ):
+                    logger.info("Skipped unchanged source: %s", source.subtitle_name)
+                    continue
+
+                reusable_clips: dict[
+                    tuple[int | None, int | None], tuple[str, str]
+                ] = {}
+                if (
+                    existing is not None
+                    and not force
+                    and source.media is not None
+                    and existing.media_fingerprint == source.media_fingerprint
+                    and existing.audio_track == source_audio_track
+                    and existing.audio_mode == source_audio_mode
+                ):
+                    reusable_clips = existing_source_clips(conn, existing.id)
+
+                clip_results: list[tuple[str | None, str | None]] = [
+                    (None, None)
+                ] * len(source.cues)
+                to_extract: list[tuple[int, Cue]] = []
+
+                if source.media is not None:
+                    for idx, prepared_cue in enumerate(source.cues):
+                        range_key = (prepared_cue.cue.start, prepared_cue.cue.end)
+                        reused = reusable_clips.get(range_key)
+                        if reused is not None and (output / reused[0]).is_file():
+                            clip_results[idx] = reused
+                        else:
+                            to_extract.append((idx, prepared_cue.cue))
+
+                    if to_extract:
+                        tmp_dir.mkdir(parents=True, exist_ok=True)
+                        media_path = source.media
+                        total_to_extract = len(to_extract)
+                        if workers == 1 or total_to_extract == 1:
+                            for done_count, (idx, cue) in enumerate(to_extract, 1):
+                                clip_results[idx] = _extract_and_store_clip(
+                                    media=media_path,
+                                    audio_track=audio_track,
+                                    cue=cue,
+                                    audio_mode=audio_mode,
+                                    output_dir=output,
+                                    tmp_dir=tmp_dir,
+                                )
+                                if done_count % 50 == 0:
+                                    print(
+                                        f"Extracted {done_count}/{total_to_extract} clips "
+                                        f"({source.subtitle.name})",
+                                        flush=True,
+                                    )
+                        else:
+                            with ThreadPoolExecutor(max_workers=workers) as executor:
+                                futures = [
+                                    (
+                                        idx,
+                                        executor.submit(
+                                            _extract_and_store_clip,
+                                            media=media_path,
+                                            audio_track=audio_track,
+                                            cue=cue,
+                                            audio_mode=audio_mode,
+                                            output_dir=output,
+                                            tmp_dir=tmp_dir,
+                                        ),
+                                    )
+                                    for idx, cue in to_extract
+                                ]
+                                for done_count, (idx, future) in enumerate(futures, 1):
+                                    clip_results[idx] = future.result()
+                                    if done_count % 50 == 0:
+                                        print(
+                                            f"Extracted {done_count}/{total_to_extract} clips "
+                                            f"({source.subtitle.name})",
+                                            flush=True,
+                                        )
+
+                quote_inputs: list[QuoteInput] = []
+                seen_entries: set[
+                    tuple[str, str | None, str | None, str | None, str]
+                ] = set()
+                for idx, prepared_cue in enumerate(source.cues, 1):
+                    audio_path, audio_digest = clip_results[idx - 1]
+                    dedup_key = (
+                        prepared_cue.cue.text,
+                        audio_path,
+                        source.work,
+                        source.episode,
+                        prepared_cue.timestamp,
+                    )
+                    if dedup_key in seen_entries:
+                        continue
+                    seen_entries.add(dedup_key)
+                    display_text = format_quote_text(
+                        prepared_cue.cue.text,
+                        work=source.work,
+                        episode=source.episode,
+                        timestamp=prepared_cue.timestamp,
+                    )
+                    quote_inputs.append(
+                        QuoteInput(
+                            cue_index=idx,
+                            text=prepared_cue.cue.text,
+                            work=source.work,
+                            episode=source.episode,
+                            timestamp=prepared_cue.timestamp,
+                            start_ms=prepared_cue.cue.start,
+                            end_ms=prepared_cue.cue.end,
+                            audio_path=audio_path,
+                            audio_digest=audio_digest,
+                            audio_mode=source_audio_mode if audio_path else None,
+                            search_text=search_key(display_text),
+                        )
+                    )
+
+                replace_source_quotes(
+                    conn,
+                    subtitle_name=source.subtitle_name,
+                    subtitle_sha256=source.subtitle_sha256,
+                    media_name=source.media.name if source.media is not None else None,
+                    media_fingerprint=source.media_fingerprint,
+                    audio_track=source_audio_track,
+                    audio_mode=source_audio_mode,
+                    params_hash=source.params_hash,
+                    work=source.work,
+                    episode=source.episode,
+                    quotes=quote_inputs,
+                )
+                committed_sources += 1
+
+        return _ensure_catalog_config(output)
+    except Exception:
+        if created_output and committed_sources == 0:
+            shutil.rmtree(output, ignore_errors=True)
+        raise
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
