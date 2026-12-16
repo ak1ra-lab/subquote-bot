@@ -21,11 +21,21 @@ from subquote_bot.config import (
     CatalogConfig,
     Quote,
     infer_audio_mode,
+    is_catalog_db_path,
+    load_catalog_settings,
     search_key,
 )
 
 CATALOG_DB_FILENAME = "catalog.sqlite3"
 CATALOG_SCHEMA_VERSION = 1
+
+_QUOTE_COLUMNS = (
+    "id, text, work, episode, timestamp, audio_path, audio_digest, audio_mode"
+)
+_QUALIFIED_QUOTE_COLUMNS = (
+    "q.id, q.text, q.work, q.episode, q.timestamp, "
+    "q.audio_path, q.audio_digest, q.audio_mode"
+)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -182,7 +192,6 @@ class ExportSource:
 class CatalogGCResult:
     orphan_files: int
     orphan_bytes: int
-    deleted: bool
 
 
 @dataclass(frozen=True)
@@ -220,6 +229,14 @@ class QuoteStore(Protocol):
 
 def _work_sort_key(work: str | None) -> tuple[int, str]:
     return (1, "") if work is None else (0, work.casefold())
+
+
+def _optional_str(value: object) -> str | None:
+    return str(value) if value is not None else None
+
+
+def _optional_int(value: int | str | None) -> int | None:
+    return int(value) if value is not None else None
 
 
 def _configure_connection(conn: sqlite3.Connection, *, read_only: bool) -> None:
@@ -495,10 +512,10 @@ def list_source_summaries(
     return [
         SourceSummary(
             subtitle_name=str(subtitle_name),
-            work=str(work_name) if work_name is not None else None,
-            episode=str(episode) if episode is not None else None,
-            media_name=str(media_name) if media_name is not None else None,
-            audio_mode=str(audio_mode) if audio_mode is not None else None,
+            work=_optional_str(work_name),
+            episode=_optional_str(episode),
+            media_name=_optional_str(media_name),
+            audio_mode=_optional_str(audio_mode),
             quote_count=int(quote_count or 0),
             audio_count=int(audio_count or 0),
             updated_at=str(updated_at),
@@ -570,14 +587,14 @@ def export_catalog_sources(
             ExportQuote(
                 cue_index=int(row[1]),
                 text=str(row[2]),
-                work=str(row[3]) if row[3] is not None else None,
-                episode=str(row[4]) if row[4] is not None else None,
-                timestamp=str(row[5]) if row[5] is not None else None,
-                start_ms=int(row[6]) if row[6] is not None else None,
-                end_ms=int(row[7]) if row[7] is not None else None,
-                audio_path=str(row[8]) if row[8] is not None else None,
-                audio_digest=str(row[9]) if row[9] is not None else None,
-                audio_mode=str(row[10]) if row[10] is not None else None,
+                work=_optional_str(row[3]),
+                episode=_optional_str(row[4]),
+                timestamp=_optional_str(row[5]),
+                start_ms=_optional_int(row[6]),
+                end_ms=_optional_int(row[7]),
+                audio_path=_optional_str(row[8]),
+                audio_digest=_optional_str(row[9]),
+                audio_mode=_optional_str(row[10]),
                 search_text=str(row[11]),
             )
         )
@@ -589,19 +606,34 @@ def export_catalog_sources(
             ExportSource(
                 subtitle_name=str(row[1]),
                 subtitle_sha256=str(row[2]),
-                media_name=str(row[3]) if row[3] is not None else None,
-                media_fingerprint=str(row[4]) if row[4] is not None else None,
-                audio_track=int(row[5]) if row[5] is not None else None,
-                audio_mode=str(row[6]) if row[6] is not None else None,
+                media_name=_optional_str(row[3]),
+                media_fingerprint=_optional_str(row[4]),
+                audio_track=_optional_int(row[5]),
+                audio_mode=_optional_str(row[6]),
                 params_hash=str(row[7]),
-                work=str(row[8]) if row[8] is not None else None,
-                episode=str(row[9]) if row[9] is not None else None,
+                work=_optional_str(row[8]),
+                episode=_optional_str(row[9]),
                 quote_count=int(row[10]),
                 updated_at=str(row[11]),
                 quotes=tuple(grouped.get(source_id, ())),
             )
         )
     return export_sources
+
+
+def _delete_sources(
+    conn: sqlite3.Connection, source_ids: Sequence[int]
+) -> tuple[int, int]:
+    if not source_ids:
+        return 0, 0
+    placeholders = ",".join("?" for _ in source_ids)
+    quotes_deleted = conn.execute(
+        f"DELETE FROM quotes WHERE source_id IN ({placeholders})", source_ids
+    ).rowcount
+    sources_deleted = conn.execute(
+        f"DELETE FROM sources WHERE id IN ({placeholders})", source_ids
+    ).rowcount
+    return int(sources_deleted), int(quotes_deleted)
 
 
 def remove_sources(
@@ -615,30 +647,14 @@ def remove_sources(
         raise ValueError("Provide exactly one of work or subtitle_name")
     with conn:
         if work is not None:
-            source_ids = [
-                int(row[0])
-                for row in conn.execute(
-                    "SELECT id FROM sources WHERE work = ?", (work,)
-                ).fetchall()
-            ]
+            rows = conn.execute(
+                "SELECT id FROM sources WHERE work = ?", (work,)
+            ).fetchall()
         else:
-            source_ids = [
-                int(row[0])
-                for row in conn.execute(
-                    "SELECT id FROM sources WHERE subtitle_name = ?",
-                    (subtitle_name,),
-                ).fetchall()
-            ]
-        if not source_ids:
-            return 0, 0
-        placeholders = ",".join("?" for _ in source_ids)
-        quotes_deleted = conn.execute(
-            f"DELETE FROM quotes WHERE source_id IN ({placeholders})", source_ids
-        ).rowcount
-        sources_deleted = conn.execute(
-            f"DELETE FROM sources WHERE id IN ({placeholders})", source_ids
-        ).rowcount
-    return int(sources_deleted), int(quotes_deleted)
+            rows = conn.execute(
+                "SELECT id FROM sources WHERE subtitle_name = ?", (subtitle_name,)
+            ).fetchall()
+        return _delete_sources(conn, [int(row[0]) for row in rows])
 
 
 def prune_sources(
@@ -647,21 +663,9 @@ def prune_sources(
     """Delete sources whose subtitle_name is not in keep_subtitle_names."""
     keep = set(keep_subtitle_names)
     with conn:
-        source_ids = [
-            int(row[0])
-            for row in conn.execute("SELECT id, subtitle_name FROM sources").fetchall()
-            if str(row[1]) not in keep
-        ]
-        if not source_ids:
-            return 0, 0
-        placeholders = ",".join("?" for _ in source_ids)
-        quotes_deleted = conn.execute(
-            f"DELETE FROM quotes WHERE source_id IN ({placeholders})", source_ids
-        ).rowcount
-        sources_deleted = conn.execute(
-            f"DELETE FROM sources WHERE id IN ({placeholders})", source_ids
-        ).rowcount
-    return int(sources_deleted), int(quotes_deleted)
+        rows = conn.execute("SELECT id, subtitle_name FROM sources").fetchall()
+        source_ids = [int(row[0]) for row in rows if str(row[1]) not in keep]
+        return _delete_sources(conn, source_ids)
 
 
 def list_referenced_audio_paths(conn: sqlite3.Connection) -> set[str]:
@@ -687,12 +691,10 @@ def resolve_catalog_db(target: Path) -> tuple[Path, Path]:
         return db_path, resolved
     if not resolved.exists():
         raise ValueError(f"Catalog path not found: {resolved}")
-    if resolved.suffix.lower() in {".sqlite", ".sqlite3", ".db"}:
+    if is_catalog_db_path(resolved):
         return resolved, resolved.parent
 
-    from subquote_bot.config import _load_catalog_settings
-
-    settings = _load_catalog_settings(resolved)
+    settings = load_catalog_settings(resolved)
     if settings.quotes_db is None:
         raise ValueError(f"{resolved} does not configure quotes_db")
     db_path = (resolved.parent / settings.quotes_db).resolve()
@@ -710,7 +712,7 @@ def gc_catalog_clips(
     """Find (and optionally delete) files under clips/ unreferenced by quotes."""
     clips_dir = base_dir / "clips"
     if not clips_dir.is_dir():
-        return CatalogGCResult(orphan_files=0, orphan_bytes=0, deleted=not dry_run)
+        return CatalogGCResult(orphan_files=0, orphan_bytes=0)
 
     referenced: set[Path] = set()
     for audio_path in list_referenced_audio_paths(conn):
@@ -749,11 +751,7 @@ def gc_catalog_clips(
         except OSError:
             pass
 
-    return CatalogGCResult(
-        orphan_files=orphan_files,
-        orphan_bytes=orphan_bytes,
-        deleted=not dry_run,
-    )
+    return CatalogGCResult(orphan_files=orphan_files, orphan_bytes=orphan_bytes)
 
 
 def _file_sha256(path: Path) -> str:
@@ -891,6 +889,19 @@ def _parse_cursor(offset: str) -> int:
     return int(offset) if offset.isdecimal() and len(offset) <= 18 else 0
 
 
+def _search_terms(query: str) -> list[str]:
+    return list(dict.fromkeys(search_key(query).split()))
+
+
+def _sqlite_search_filter(terms: Sequence[str]) -> tuple[str | None, str]:
+    long_terms = [term for term in terms if len(term) >= 3]
+    match_expr = (
+        " ".join(_fts_quote(term) for term in long_terms) if long_terms else None
+    )
+    instr_clauses = " AND ".join("instr(q.search_text, ?) > 0" for _ in terms)
+    return match_expr, instr_clauses
+
+
 def _resolve_db_audio(
     audio_path: str | None,
     audio_digest: str | None,
@@ -951,7 +962,7 @@ class MemoryQuoteStore:
         return [entry for _, entry in sample]
 
     def random_match(self, query: str) -> IndexedQuote | None:
-        terms = list(dict.fromkeys(search_key(query).split()))
+        terms = _search_terms(query)
         if not terms:
             sample = self.random_sample(1)
             return sample[0] if sample else None
@@ -984,11 +995,11 @@ class MemoryQuoteStore:
     ) -> tuple[list[IndexedQuote], str]:
         if limit <= 0:
             return [], ""
-        terms = search_key(query).split()
+        terms = _search_terms(query)
         if not terms:
             return self.random_sample(limit), ""
 
-        start = int(offset) if offset.isdecimal() and len(offset) <= 16 else 0
+        start = _parse_cursor(offset)
         stop = start + limit
         page: list[IndexedQuote] = []
         matched = 0
@@ -1134,11 +1145,7 @@ class SqliteQuoteStore:
             target = min(limit, total)
             if total <= target:
                 rows = self._conn.execute(
-                    """
-                    SELECT id, text, work, episode, timestamp,
-                           audio_path, audio_digest, audio_mode
-                    FROM quotes
-                    """
+                    f"SELECT {_QUOTE_COLUMNS} FROM quotes"
                 ).fetchall()
                 random.shuffle(rows)
                 return [self._row_to_indexed(row) for row in rows[:target]]
@@ -1170,12 +1177,8 @@ class SqliteQuoteStore:
                         break
                     placeholders = ",".join("?" for _ in candidates)
                     rows = self._conn.execute(
-                        f"""
-                        SELECT id, text, work, episode, timestamp,
-                               audio_path, audio_digest, audio_mode
-                        FROM quotes
-                        WHERE id IN ({placeholders})
-                        """,
+                        f"SELECT {_QUOTE_COLUMNS} FROM quotes "
+                        f"WHERE id IN ({placeholders})",
                         candidates,
                     ).fetchall()
                     random.shuffle(rows)
@@ -1191,25 +1194,15 @@ class SqliteQuoteStore:
                 if picked:
                     placeholders = ",".join("?" for _ in picked)
                     rows = self._conn.execute(
-                        f"""
-                        SELECT id, text, work, episode, timestamp,
-                               audio_path, audio_digest, audio_mode
-                        FROM quotes
-                        WHERE id NOT IN ({placeholders})
-                        ORDER BY RANDOM()
-                        LIMIT ?
-                        """,
+                        f"SELECT {_QUOTE_COLUMNS} FROM quotes "
+                        f"WHERE id NOT IN ({placeholders}) "
+                        "ORDER BY RANDOM() LIMIT ?",
                         [*picked.keys(), remaining],
                     ).fetchall()
                 else:
                     rows = self._conn.execute(
-                        """
-                        SELECT id, text, work, episode, timestamp,
-                               audio_path, audio_digest, audio_mode
-                        FROM quotes
-                        ORDER BY RANDOM()
-                        LIMIT ?
-                        """,
+                        f"SELECT {_QUOTE_COLUMNS} FROM quotes "
+                        "ORDER BY RANDOM() LIMIT ?",
                         (remaining,),
                     ).fetchall()
                 for row in rows:
@@ -1224,20 +1217,17 @@ class SqliteQuoteStore:
     ) -> tuple[list[IndexedQuote], str]:
         if limit <= 0:
             return [], ""
-        terms = list(dict.fromkeys(search_key(query).split()))
+        terms = _search_terms(query)
         if not terms:
             return self.random_sample(limit), ""
 
         last_id = _parse_cursor(offset)
-        long_terms = [term for term in terms if len(term) >= 3]
-        instr_clauses = " AND ".join("instr(q.search_text, ?) > 0" for _ in terms)
+        match_expr, instr_clauses = _sqlite_search_filter(terms)
 
         with self._lock:
-            if long_terms:
-                match_expr = " ".join(_fts_quote(term) for term in long_terms)
+            if match_expr is not None:
                 sql = (
-                    "SELECT q.id, q.text, q.work, q.episode, q.timestamp, "
-                    "       q.audio_path, q.audio_digest, q.audio_mode "
+                    f"SELECT {_QUALIFIED_QUOTE_COLUMNS} "
                     "FROM quotes_fts "
                     "JOIN quotes q ON q.id = quotes_fts.rowid "
                     "WHERE quotes_fts MATCH ? "
@@ -1249,8 +1239,7 @@ class SqliteQuoteStore:
                 params: list[object] = [match_expr, last_id, *terms, limit + 1]
             else:
                 sql = (
-                    "SELECT q.id, q.text, q.work, q.episode, q.timestamp, "
-                    "       q.audio_path, q.audio_digest, q.audio_mode "
+                    f"SELECT {_QUALIFIED_QUOTE_COLUMNS} "
                     "FROM quotes q "
                     "WHERE q.id > ? "
                     f"  AND {instr_clauses} "
@@ -1266,19 +1255,16 @@ class SqliteQuoteStore:
         return [self._row_to_indexed(row) for row in page_rows], next_offset
 
     def random_match(self, query: str) -> IndexedQuote | None:
-        terms = list(dict.fromkeys(search_key(query).split()))
+        terms = _search_terms(query)
         if not terms:
             sample = self.random_sample(1)
             return sample[0] if sample else None
 
-        long_terms = [term for term in terms if len(term) >= 3]
-        instr_clauses = " AND ".join("instr(q.search_text, ?) > 0" for _ in terms)
+        match_expr, instr_clauses = _sqlite_search_filter(terms)
         with self._lock:
-            if long_terms:
-                match_expr = " ".join(_fts_quote(term) for term in long_terms)
+            if match_expr is not None:
                 sql = (
-                    "SELECT q.id, q.text, q.work, q.episode, q.timestamp, "
-                    "       q.audio_path, q.audio_digest, q.audio_mode "
+                    f"SELECT {_QUALIFIED_QUOTE_COLUMNS} "
                     "FROM quotes_fts "
                     "JOIN quotes q ON q.id = quotes_fts.rowid "
                     "WHERE quotes_fts MATCH ? "
@@ -1288,8 +1274,7 @@ class SqliteQuoteStore:
                 params: list[object] = [match_expr, *terms]
             else:
                 sql = (
-                    "SELECT q.id, q.text, q.work, q.episode, q.timestamp, "
-                    "       q.audio_path, q.audio_digest, q.audio_mode "
+                    f"SELECT {_QUALIFIED_QUOTE_COLUMNS} "
                     "FROM quotes q "
                     f"WHERE {instr_clauses} "
                     "ORDER BY RANDOM() LIMIT 1"
@@ -1339,7 +1324,7 @@ class CompositeQuoteStore:
         ]
 
     def random_match(self, query: str) -> IndexedQuote | None:
-        if not search_key(query).split():
+        if not _search_terms(query):
             sample = self.random_sample(1)
             return sample[0] if sample else None
         candidates = [
@@ -1379,7 +1364,7 @@ class CompositeQuoteStore:
     ) -> tuple[list[IndexedQuote], str]:
         if limit <= 0:
             return [], ""
-        if not search_key(query).split():
+        if not _search_terms(query):
             return self.random_sample(limit), ""
 
         if offset.startswith("d:"):

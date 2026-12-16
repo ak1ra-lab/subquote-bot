@@ -229,12 +229,12 @@ def read_document(path: Path) -> object:
             )
 
 
-def _is_catalog_db_path(path: Path) -> bool:
+def is_catalog_db_path(path: Path) -> bool:
     return path.suffix.lower() in CATALOG_DB_EXTENSIONS
 
 
-def _load_catalog_settings(path: Path) -> CatalogSettings:
-    if _is_catalog_db_path(path):
+def load_catalog_settings(path: Path) -> CatalogSettings:
+    if is_catalog_db_path(path):
         return CatalogSettings(quotes_db=path.name)
     return CatalogSettings.model_validate(read_document(path))
 
@@ -472,7 +472,7 @@ def load_catalog(
     config_path: Path,
     upload_chat_id: int | str | None = None,
 ) -> CatalogConfig:
-    settings = _load_catalog_settings(config_path)
+    settings = load_catalog_settings(config_path)
     return _build_catalog(
         settings,
         base=config_path.parent,
@@ -506,8 +506,8 @@ def load_bot_configs(
     require_tokens: bool = True,
 ) -> list[BotConfig]:
     cache_path = _cache_path(config_path)
-    if _is_catalog_db_path(config_path):
-        settings = _load_catalog_settings(config_path)
+    if is_catalog_db_path(config_path):
+        settings = load_catalog_settings(config_path)
     else:
         document = read_document(config_path)
         if isinstance(document, dict) and "bots" in document:
@@ -525,7 +525,7 @@ def load_bot_configs(
                 catalog_path = config_path.parent / bot.catalog
                 try:
                     bot_catalog_settings = _apply_bot_overrides(
-                        _load_catalog_settings(catalog_path), bot
+                        load_catalog_settings(catalog_path), bot
                     )
                     catalog = _build_catalog(
                         bot_catalog_settings,
