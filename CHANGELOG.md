@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
+### Added
+
+- SQLite FTS5 `trigram` catalog database (`catalog.sqlite3`) and `QuoteStore`
+  abstraction supporting WAL live updates, short-term exact fallback, and
+  `O(1)` primary-key random sampling.
+- Incremental `preprocess` tracking by Unicode-normalized `subtitle_name`,
+  subtitle SHA-256, and fast media fingerprint, with clip reuse across edited
+  subtitles, `--work` override, `--force`, and `--workers` parallel FFmpeg
+  extraction.
+- `catalog stats`, `catalog remove`, and `catalog gc` (`--dry-run`, `--vacuum`)
+  management subcommands.
+- Direct `catalog.sqlite3` loading via `--config` or multi-bot service configs
+  with per-bot overrides (`page_size`, `url_prefix`, `show_source_in_inline`,
+  `show_source_in_message`).
+
+### Changed
+
+- **Breaking:** `preprocess` now writes `catalog.sqlite3` and deterministic
+  (`-bitexact`) SHA-256 content-addressed clips under
+  `clips/<xx>/<sha256>.<ext>` instead of flat `config.json` with sequential
+  clip filenames.
+- Replaced eager startup bulk uploads with lazy per-query Telegram uploads
+  using bounded concurrency, single-flight deduplication, and text fallback on
+  `RetryAfter` flood waits or response-budget exhaustion.
+- Ansible deployment now renders native `bots.yaml`, defaults to syncing
+  `catalog.sqlite3`, and excludes SQLite WAL/SHM sidecars and temporary staging
+  clips from `rsync`.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added
@@ -52,6 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Offline `--check` validation, Docker Compose setup, and bilingual English and
   Simplified Chinese documentation.
 
-[Unreleased]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ak1ra-lab/subquote-bot/releases/tag/v0.1.0
