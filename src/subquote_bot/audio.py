@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
@@ -29,6 +30,21 @@ DEFAULT_QUERY_UPLOAD_BUDGET = 7.0
 MAX_INLINE_RETRY_AFTER = 2.5
 
 _FlightKey = tuple[AudioMode, str, str]
+
+
+@dataclass(frozen=True)
+class _ClipUpload:
+    path: Path
+    mode: AudioMode
+    digest: str
+    title: str
+    cache_title: str
+    performer: str | None
+    data: bytes | None = None
+
+    @property
+    def flight_key(self) -> _FlightKey:
+        return (self.mode, self.digest, self.cache_title)
 
 
 def _truncate(text: str, limit: int = 64) -> str:
@@ -169,20 +185,11 @@ class AudioUploader:
                 )
 
     async def _upload_with_budget(
-        self,
-        *,
-        path: Path,
-        data: bytes | None,
-        mode: AudioMode,
-        digest: str,
-        title: str,
-        cache_title: str,
-        performer: str | None,
-        deadline: float,
+        self, clip: _ClipUpload, *, deadline: float
     ) -> str | None:
         chat_id = self._chat_id
         if chat_id is None:
-            logger.error("Local audio requires upload_chat_id: %s", path)
+            logger.error("Local audio requires upload_chat_id: %s", clip.path)
             return None
 
         remaining = deadline - time.monotonic()
@@ -196,16 +203,18 @@ class AudioUploader:
 
         try:
             # Re-check cache in case a sibling upload just persisted it.
-            cached = self._lookup_cached(mode, digest, cache_title)
+            cached = self._lookup_cached(clip.mode, clip.digest, clip.cache_title)
             if cached is not None:
                 return cached
 
-            payload = data
+            payload = clip.data
             if payload is None:
                 try:
-                    payload = await asyncio.to_thread(path.read_bytes)
+                    payload = await asyncio.to_thread(clip.path.read_bytes)
                 except OSError as exc:
-                    logger.warning("Missing or unreadable audio clip %s: %s", path, exc)
+                    logger.warning(
+                        "Missing or unreadable audio clip %s: %s", clip.path, exc
+                    )
                     return None
 
             while True:
@@ -215,7 +224,7 @@ class AudioUploader:
                     if wait > self._max_inline_retry_after or now + wait >= deadline:
                         logger.warning(
                             "Deferring upload for %s during Telegram flood wait (%.1fs remaining)",
-                            path,
+                            clip.path,
                             wait,
                         )
                         return None
@@ -228,11 +237,11 @@ class AudioUploader:
                     file_id = await _send_clip(
                         self._bot,
                         chat_id,
-                        path,
+                        clip.path,
                         payload,
-                        title,
-                        mode,
-                        performer=performer,
+                        clip.title,
+                        clip.mode,
+                        performer=clip.performer,
                     )
                 except RetryAfter as exc:
                     delay = _retry_after_seconds(exc)
@@ -244,32 +253,25 @@ class AudioUploader:
                         continue
                     logger.warning(
                         "Telegram rate limited upload for %s (retry after %.1fs); deferring",
-                        path,
+                        clip.path,
                         delay,
                     )
                     return None
                 except TelegramError as exc:
-                    logger.warning("Failed to upload %s to Telegram: %s", path, exc)
+                    logger.warning(
+                        "Failed to upload %s to Telegram: %s", clip.path, exc
+                    )
                     return None
 
-                self._store_cached(mode, digest, cache_title, file_id)
+                self._store_cached(clip.mode, clip.digest, clip.cache_title, file_id)
                 return file_id
         finally:
             self._semaphore.release()
 
     async def _resolve_single_flight(
-        self,
-        *,
-        flight_key: _FlightKey,
-        path: Path,
-        data: bytes | None,
-        mode: AudioMode,
-        digest: str,
-        title: str,
-        cache_title: str,
-        performer: str | None,
-        deadline: float,
+        self, clip: _ClipUpload, *, deadline: float
     ) -> str | None:
+        flight_key = clip.flight_key
         existing = self._in_flight.get(flight_key)
         if existing is not None:
             remaining = deadline - time.monotonic()
@@ -286,25 +288,18 @@ class AudioUploader:
         future: asyncio.Future[str | None] = loop.create_future()
         self._in_flight[flight_key] = future
         try:
-            result = await self._upload_with_budget(
-                path=path,
-                data=data,
-                mode=mode,
-                digest=digest,
-                title=title,
-                cache_title=cache_title,
-                performer=performer,
-                deadline=deadline,
-            )
+            try:
+                result = await self._upload_with_budget(clip, deadline=deadline)
+            except Exception as exc:
+                logger.warning("Unexpected upload error for %s: %s", clip.path, exc)
+                result = None
             if not future.done():
                 future.set_result(result)
             return result
-        except Exception as exc:
+        finally:
+            # Unblock waiters if this flight was cancelled before finishing.
             if not future.done():
                 future.set_result(None)
-            logger.warning("Unexpected upload error for %s: %s", path, exc)
-            return None
-        finally:
             if self._in_flight.get(flight_key) is future:
                 del self._in_flight[flight_key]
 
@@ -313,9 +308,7 @@ class AudioUploader:
     ) -> dict[Quote, str]:
         """Return cached or freshly uploaded Telegram file_ids for local clips in quotes."""
         resolved: dict[Quote, str] = {}
-        pending: list[
-            tuple[Quote, Path, bytes | None, AudioMode, str, str, str, str | None]
-        ] = []
+        pending: list[tuple[Quote, _ClipUpload]] = []
 
         for quote in quotes:
             path = quote.audio
@@ -339,7 +332,18 @@ class AudioUploader:
                 resolved[quote] = cached
                 continue
             pending.append(
-                (quote, path, data, mode, digest, title, cache_title, performer)
+                (
+                    quote,
+                    _ClipUpload(
+                        path=path,
+                        mode=mode,
+                        digest=digest,
+                        title=title,
+                        cache_title=cache_title,
+                        performer=performer,
+                        data=data,
+                    ),
+                )
             )
 
         if not pending:
@@ -349,36 +353,23 @@ class AudioUploader:
         deadline = time.monotonic() + budget
 
         # Deduplicate uploads by cache key within the same page.
-        unique_tasks: dict[
-            _FlightKey,
-            tuple[Path, bytes | None, AudioMode, str, str, str, str | None],
-        ] = {}
+        unique_clips: dict[_FlightKey, _ClipUpload] = {}
         quote_keys: list[tuple[Quote, _FlightKey]] = []
-        for quote, path, data, mode, digest, title, cache_title, performer in pending:
-            flight_key: _FlightKey = (mode, digest, cache_title)
+        for quote, clip in pending:
+            flight_key = clip.flight_key
             quote_keys.append((quote, flight_key))
-            unique_tasks.setdefault(
-                flight_key, (path, data, mode, digest, title, cache_title, performer)
-            )
+            unique_clips.setdefault(flight_key, clip)
 
-        keys = list(unique_tasks)
+        flights = list(unique_clips.items())
         results = await asyncio.gather(
             *(
-                self._resolve_single_flight(
-                    flight_key=key,
-                    path=unique_tasks[key][0],
-                    data=unique_tasks[key][1],
-                    mode=unique_tasks[key][2],
-                    digest=unique_tasks[key][3],
-                    title=unique_tasks[key][4],
-                    cache_title=unique_tasks[key][5],
-                    performer=unique_tasks[key][6],
-                    deadline=deadline,
-                )
-                for key in keys
+                self._resolve_single_flight(clip, deadline=deadline)
+                for _, clip in flights
             )
         )
-        uploaded_by_key = dict(zip(keys, results, strict=True))
+        uploaded_by_key = {
+            key: file_id for (key, _), file_id in zip(flights, results, strict=True)
+        }
         for quote, key in quote_keys:
             file_id = uploaded_by_key.get(key)
             if file_id is not None:
