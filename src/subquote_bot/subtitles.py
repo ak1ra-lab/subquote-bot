@@ -10,6 +10,8 @@ from itertools import groupby
 from pathlib import Path
 from unicodedata import normalize
 
+SUBTITLE_EXTENSIONS = frozenset({".srt", ".ass", ".lrc"})
+
 LRC_OFFSET_RE = re.compile(r"^\[offset:\s*([+-]?\d+)\s*\]$", re.IGNORECASE)
 LRC_TIMESTAMP_RE = re.compile(r"\[(\d+):(\d{1,2})(?:[.:](\d{1,3}))?\]")
 LRC_INLINE_TIME_RE = re.compile(r"<\d+:\d{1,2}(?:[.:]\d{1,3})?>")
@@ -134,6 +136,66 @@ def _matches_style_filters(
     return True
 
 
+@dataclass(frozen=True)
+class StyleSummary:
+    style: str
+    cue_count: int
+    file_count: int
+    sample: str
+
+
+def _parse_ssa(path: Path, content: str, format_name: str):
+    import pysubs2
+
+    try:
+        return pysubs2.SSAFile.from_string(content, format_=format_name)
+    except (ValueError, pysubs2.Pysubs2Error) as exc:
+        raise ValueError(
+            f"{path}: cannot parse {format_name.upper()} subtitles: {exc}"
+        ) from exc
+
+
+def _extract_event_text(plaintext: str, *, unescape_html: bool) -> str:
+    text = unescape(plaintext) if unescape_html else plaintext
+    return " ".join(line.strip() for line in text.splitlines() if line.strip())
+
+
+def inspect_ass_styles(
+    paths: Sequence[Path], encoding: str | None = None
+) -> list[StyleSummary]:
+    """Summarize ASS dialogue styles across one or more .ass files."""
+    counts: dict[str, int] = {}
+    file_counts: dict[str, int] = {}
+    samples: dict[str, str] = {}
+
+    for path in paths:
+        if path.suffix.lower() != ".ass":
+            raise ValueError(f"{path}: expected an .ass subtitle file")
+        content = decode_subtitles(path, encoding)
+        subtitles = _parse_ssa(path, content, "ass")
+        seen_in_file: set[str] = set()
+        for event in subtitles.get_text_events():
+            text = _extract_event_text(event.plaintext, unescape_html=False)
+            if not text:
+                continue
+            style = event.style.strip()
+            counts[style] = counts.get(style, 0) + 1
+            seen_in_file.add(style)
+            samples.setdefault(style, text)
+        for style in seen_in_file:
+            file_counts[style] = file_counts.get(style, 0) + 1
+
+    return [
+        StyleSummary(
+            style=style,
+            cue_count=counts[style],
+            file_count=file_counts[style],
+            sample=samples[style],
+        )
+        for style in sorted(counts, key=lambda name: (-counts[name], name.casefold()))
+    ]
+
+
 def read_cues(
     path: Path,
     encoding: str | None = None,
@@ -141,23 +203,17 @@ def read_cues(
     include_styles: Sequence[str] | None = None,
     exclude_styles: Sequence[str] | None = None,
 ) -> list[Cue]:
-    format_name = path.suffix.lower().lstrip(".")
-    if format_name not in {"srt", "ass", "lrc"}:
+    suffix = path.suffix.lower()
+    if suffix not in SUBTITLE_EXTENSIONS:
         raise ValueError(f"{path}: expected an .srt, .ass or .lrc subtitle file")
+    format_name = suffix.lstrip(".")
 
     content = decode_subtitles(path, encoding)
     available_styles: list[str] = []
     if format_name == "lrc":
         cues = parse_lrc(content)
     else:
-        import pysubs2
-
-        try:
-            subtitles = pysubs2.SSAFile.from_string(content, format_=format_name)
-        except (ValueError, pysubs2.Pysubs2Error) as exc:
-            raise ValueError(
-                f"{path}: cannot parse {format_name.upper()} subtitles: {exc}"
-            ) from exc
+        subtitles = _parse_ssa(path, content, format_name)
         include_patterns = [
             _normalize_style(pattern) for pattern in include_styles or ()
         ]
@@ -167,10 +223,9 @@ def read_cues(
         cues = []
         seen_styles: dict[str, None] = {}
         for event in subtitles.get_text_events():
-            text = event.plaintext
-            if format_name == "srt":
-                text = unescape(text)
-            text = " ".join(line.strip() for line in text.splitlines() if line.strip())
+            text = _extract_event_text(
+                event.plaintext, unescape_html=(format_name == "srt")
+            )
             if not text:
                 continue
             if format_name == "ass":

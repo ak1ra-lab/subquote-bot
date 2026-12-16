@@ -38,6 +38,14 @@ docs-serve:
 docs-build:
     NO_MKDOCS_2_WARNING=1 uv run mkdocs build
 
+# Deploy service via Ansible (requires ansible/inventory.yml)
+deploy *ARGS:
+    ansible-playbook -i ansible/inventory.yml ansible/site.yml {{ARGS}}
+
+# Sync only bot catalogs and clips via Ansible (skips package build/install)
+sync-catalog *ARGS:
+    ansible-playbook -i ansible/inventory.yml ansible/site.yml --tags catalog {{ARGS}}
+
 # Remove build artifacts
 clean:
     rm -rf dist/ site/ .cache/ .ruff_cache/ .pytest_cache/ htmlcov/ .coverage

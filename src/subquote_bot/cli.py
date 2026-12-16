@@ -85,12 +85,17 @@ def create_parser() -> argparse.ArgumentParser:
         "preprocess",
         help="Extract voice/audio clips and write catalog.sqlite3",
     )
-    prepare.add_argument(
+    prepare_input = prepare.add_mutually_exclusive_group(required=True)
+    prepare_input.add_argument(
         "--subtitles",
         nargs="+",
         type=Path,
-        required=True,
-        help="One or more SRT, ASS or LRC files",
+        help="One or more SRT, ASS or LRC files or directories (searched recursively)",
+    )
+    prepare_input.add_argument(
+        "--manifest",
+        type=Path,
+        help="TOML, YAML or JSON manifest defining subtitle sources and options",
     )
     prepare.add_argument(
         "--subtitle-encoding",
@@ -101,15 +106,18 @@ def create_parser() -> argparse.ArgumentParser:
         "--media",
         nargs="+",
         type=Path,
-        help="Local media files or directory (default: auto-match beside subtitles)",
+        help="Local media files or directories (default: auto-match beside subtitles)",
     )
     prepare.add_argument(
-        "--audio-track", type=int, default=0, help="Audio track index, starting at 0"
+        "--audio-track",
+        type=int,
+        default=None,
+        help="Audio track index, starting at 0 (default: 0)",
     )
     prepare.add_argument(
         "--audio-mode",
         choices=("voice", "audio"),
-        default="voice",
+        default=None,
         help="Output format: voice (.ogg Opus) or audio (.mp3) (default: voice)",
     )
     prepare.add_argument(
@@ -122,6 +130,11 @@ def create_parser() -> argparse.ArgumentParser:
         help="Re-process subtitles even if inputs and options have not changed",
     )
     prepare.add_argument(
+        "--prune",
+        action="store_true",
+        help="Remove existing catalog sources not present in this run",
+    )
+    prepare.add_argument(
         "--workers",
         type=int,
         default=1,
@@ -130,8 +143,24 @@ def create_parser() -> argparse.ArgumentParser:
     prepare.add_argument(
         "--output",
         type=Path,
-        required=True,
-        help="Output catalog directory (created or updated incrementally)",
+        default=None,
+        help="Output catalog directory (required unless set in --manifest)",
+    )
+
+    styles = commands.add_parser(
+        "styles",
+        help="Inspect ASS dialogue styles in subtitle files or directories",
+    )
+    styles.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        metavar="PATH",
+        help="One or more .ass files or directories (searched recursively)",
+    )
+    styles.add_argument(
+        "--subtitle-encoding",
+        help="Override subtitle encoding (default: auto-detect)",
     )
 
     catalog = commands.add_parser(
@@ -230,28 +259,94 @@ def run(args: argparse.Namespace) -> None:
 
 
 def run_preprocess(args: argparse.Namespace) -> None:
-    from subquote_bot.preprocess import preprocess
+    from subquote_bot.preprocess import preprocess, preprocess_manifest
 
     logging.basicConfig(format="%(levelname)s %(message)s")
-    path = preprocess(
-        subtitles=args.subtitles,
-        media=args.media,
-        output=args.output,
-        audio_track=args.audio_track,
-        subtitle_encoding=args.subtitle_encoding,
-        include_styles=args.include_style,
-        exclude_styles=args.exclude_style,
-        audio_mode=args.audio_mode,
-        work=args.work,
-        force=args.force,
-        workers=args.workers,
-    )
+    if args.manifest is not None:
+        disallowed = [
+            flag
+            for flag, value in (
+                ("--media", args.media),
+                ("--subtitle-encoding", args.subtitle_encoding),
+                ("--include-style", args.include_style),
+                ("--exclude-style", args.exclude_style),
+                ("--audio-track", args.audio_track),
+                ("--audio-mode", args.audio_mode),
+                ("--work", args.work),
+            )
+            if value is not None
+        ]
+        if disallowed:
+            flags = ", ".join(disallowed)
+            raise ValueError(
+                f"{flags} cannot be combined with --manifest; set them in the manifest instead"
+            )
+        path = preprocess_manifest(
+            manifest=args.manifest,
+            output=args.output,
+            force=args.force,
+            workers=args.workers,
+            prune=args.prune,
+        )
+    else:
+        if args.output is None:
+            raise ValueError("--output is required when using --subtitles")
+        path = preprocess(
+            subtitles=args.subtitles,
+            media=args.media,
+            output=args.output,
+            audio_track=0 if args.audio_track is None else args.audio_track,
+            subtitle_encoding=args.subtitle_encoding,
+            include_styles=args.include_style,
+            exclude_styles=args.exclude_style,
+            audio_mode="voice" if args.audio_mode is None else args.audio_mode,
+            work=args.work,
+            force=args.force,
+            workers=args.workers,
+            prune=args.prune,
+        )
     print(f"Wrote {path}")
     if (path.parent / "clips").is_dir():
         print(
             "Local clips require upload_chat_id: set it in the catalog or bots file, "
             "or pass --upload-chat-id or UPLOAD_CHAT_ID when running the bot."
         )
+
+
+def _format_sample(text: str, max_length: int = 60) -> str:
+    if len(text) <= max_length:
+        return text
+    return f"{text[: max_length - 1]}…"
+
+
+def run_styles(args: argparse.Namespace) -> None:
+    from subquote_bot.preprocess import expand_subtitle_paths
+    from subquote_bot.subtitles import inspect_ass_styles
+
+    ass_files = expand_subtitle_paths(args.paths, extensions={".ass"})
+    grouped: dict[Path, list[Path]] = {}
+    for file_path in ass_files:
+        grouped.setdefault(file_path.parent, []).append(file_path)
+
+    for index, (directory, files) in enumerate(grouped.items()):
+        if index > 0:
+            print()
+        summaries = inspect_ass_styles(files, encoding=args.subtitle_encoding)
+        label = str(directory)
+        file_word = "file" if len(files) == 1 else "files"
+        print(f"{label} ({len(files)} .ass {file_word}):")
+        if not summaries:
+            print("  (no dialogue cues found)")
+            continue
+        style_width = max(
+            len(repr(item.style if item.style else "")) for item in summaries
+        )
+        for item in summaries:
+            style_label = repr(item.style)
+            print(
+                f"  {item.cue_count:6d} cues ({item.file_count}/{len(files)})  "
+                f"{style_label:<{style_width}}  e.g. {_format_sample(item.sample)}"
+            )
 
 
 def run_catalog(args: argparse.Namespace) -> None:
@@ -289,9 +384,15 @@ def run_catalog(args: argparse.Namespace) -> None:
         return
 
     if args.catalog_command == "remove":
+        from unicodedata import normalize
+
         with closing(init_catalog_db(db_path)) as conn:
             sources_deleted, quotes_deleted = remove_sources(
-                conn, work=args.work, subtitle_name=args.source
+                conn,
+                work=args.work,
+                subtitle_name=(
+                    normalize("NFC", args.source) if args.source is not None else None
+                ),
             )
         if sources_deleted == 0:
             print("No matching sources found")
@@ -334,6 +435,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         if args.command == "preprocess":
             run_preprocess(args)
+        elif args.command == "styles":
+            run_styles(args)
         elif args.command == "catalog":
             run_catalog(args)
         else:

@@ -5,9 +5,10 @@
 `preprocess` extracts a voice or audio clip for each valid subtitle cue and
 populates a SQLite-backed catalog directory (`catalog.sqlite3` and sharded clip
 files under `clips/`). It accepts one or more `.srt`, `.ass`, or `.lrc` files
-(shell globs work), and you can run it repeatedly against the same `--output`
-directory to append new series or update existing episodes. FFmpeg must be on
-`PATH`; voice mode needs `libopus` and audio mode needs `libmp3lame`.
+or directories (searched recursively), or a declarative `--manifest` file, and
+you can run it repeatedly against the same `--output` directory to append new
+series or update existing episodes. FFmpeg must be on `PATH`; voice mode needs
+`libopus` and audio mode needs `libmp3lame`.
 
 Preprocessing is fully offline: it never sends Telegram messages, and generated
 catalogs contain only quote and media settings (no tokens, upload chat IDs, or
@@ -15,9 +16,9 @@ URL prefixes). Use the catalog directly with `BOT_TOKEN` or `--token` for a
 single bot, or reference it from a multi-bot service configuration.
 
 ```bash
-# Auto-match media beside each subtitle and output .ogg voice clips
+# Auto-match media beside each subtitle (files or directories, recursively)
 uv run subquote-bot preprocess \
-  --subtitles series_a/*.ass \
+  --subtitles series_a/ \
   --output config/anime
 
 # Append another series to the same catalog using 4 parallel FFmpeg workers
@@ -33,6 +34,11 @@ uv run subquote-bot preprocess \
   --media episode01.mkv \
   --audio-mode audio \
   --output config/episode01
+
+# Rebuild declaratively from a manifest and remove dropped sources
+uv run subquote-bot preprocess \
+  --manifest manifest.toml \
+  --prune
 
 uv run subquote-bot --config config/anime/catalog.sqlite3 --check
 ```
@@ -99,6 +105,46 @@ Cues with invalid time ranges, such as a zero duration, inverted start/end, or
 negative start, are skipped with a warning. If every cue is invalid, no output
 is created.
 
+## Declarative manifests and ASS style inspection
+
+Different fansub groups use different ASS style names for main dialogue (for
+example `Default`, `*Default`, or `Text - CN`), while OP/ED karaoke styles can
+have thousands of cues. Use `subquote-bot styles` to summarize all ASS dialogue
+styles across files or directories before writing filters:
+
+```bash
+uv run subquote-bot styles subs/
+```
+
+To make multi-series catalogs reproducible and easy to rebuild, describe your
+sources in a TOML, YAML, or JSON manifest and pass it to `preprocess --manifest`:
+
+```toml
+# Optional defaults shared by all [[sources]] entries
+output = "config/anime"
+include_styles = ["Default"]
+# audio_mode = "voice"
+# audio_track = 0
+
+[[sources]]
+subtitles = "subs/series-a"
+# inherits include_styles = ["Default"]
+
+[[sources]]
+subtitles = "subs/series-b"
+include_styles = ["Text - CN", "Text - CN - UP"]
+work = "Series B"
+
+[[sources]]
+subtitles = ["subs/series-c/ep01.ass", "subs/series-c/ep02.ass"]
+include_styles = [] # override top-level default to keep all styles
+```
+
+Relative `output`, `subtitles`, and `media` paths resolve against the
+manifest's directory. CLI `--output` overrides `output` from the manifest, and
+`--prune` removes any sources already in `catalog.sqlite3` that are no longer
+present in the current run.
+
 ## Incremental updates and re-running
 
 `catalog.sqlite3` tracks each ingested subtitle file by its Unicode-normalized
@@ -114,6 +160,8 @@ fingerprint, and preprocessing options:
 - **New episodes or new series**: appended to `catalog.sqlite3` without
   touching existing entries. Because the database uses WAL mode, a running bot
   picks up newly committed quotes automatically without restarting.
+- **`--prune`**: removes existing catalog sources not included in the current
+  run (useful when rebuilding declaratively with `--manifest`).
 - **`--force`**: bypasses fingerprint checks and re-extracts clips.
 - **`--workers N`**: extracts clips in parallel across `N` FFmpeg workers.
 

@@ -287,3 +287,47 @@ def test_catalog_stats_remove_and_gc_cli(tmp_path, capsys):
     # remove missing work prints cleanly
     main(["catalog", "remove", "--catalog", str(catalog_dir), "--work", "Missing"])
     assert "No matching sources found" in capsys.readouterr().out
+
+
+def test_preprocess_manifest_and_styles_cli(tmp_path, capsys):
+    series_dir = tmp_path / "subs" / "gbc"
+    series_dir.mkdir(parents=True)
+    (series_dir / "Show.E01.ass").write_text(
+        "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.10,0:00:01.00,OPCN,,0,0,0,,OP line\n"
+        "Dialogue: 0,0:00:01.10,0:00:02.00,Text - CN,,0,0,0,,Main line\n",
+        encoding="utf-8",
+    )
+
+    main(["styles", str(tmp_path / "subs")])
+    styles_out = capsys.readouterr().out
+    assert "gbc (1 .ass file):" in styles_out
+    assert "'OPCN'" in styles_out
+    assert "'Text - CN'" in styles_out
+
+    manifest = tmp_path / "manifest.toml"
+    manifest.write_text(
+        'output = "out"\n\n'
+        "[[sources]]\n"
+        'subtitles = "subs/gbc"\n'
+        'include_styles = ["Text - CN"]\n',
+        encoding="utf-8",
+    )
+
+    # Rejects per-source flags alongside --manifest
+    with pytest.raises(SystemExit) as exit_info:
+        main(["preprocess", "--manifest", str(manifest), "--include-style", "Default"])
+    assert exit_info.value.code == 2
+    assert "cannot be combined with --manifest" in capsys.readouterr().err
+
+    # Requires --output when using --subtitles
+    with pytest.raises(SystemExit) as exit_info:
+        main(["preprocess", "--subtitles", str(series_dir)])
+    assert exit_info.value.code == 2
+    assert "--output is required" in capsys.readouterr().err
+
+    # Runs cleanly via --manifest
+    main(["preprocess", "--manifest", str(manifest), "--prune"])
+    assert "Wrote " in capsys.readouterr().out
+    assert (tmp_path / "out" / "catalog.sqlite3").is_file()

@@ -10,12 +10,14 @@ import re
 import shutil
 import subprocess
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from unicodedata import normalize
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from subquote_bot.config import (
     AUDIO_MODE_EXTENSIONS,
@@ -23,7 +25,9 @@ from subquote_bot.config import (
     MAX_LOCAL_AUDIO_BYTES,
     MAX_TEXT_LENGTH,
     AudioMode,
+    NonEmpty,
     format_quote_text,
+    read_document,
     search_key,
 )
 from subquote_bot.store import (
@@ -32,9 +36,10 @@ from subquote_bot.store import (
     existing_source_clips,
     get_source,
     init_catalog_db,
+    prune_sources,
     replace_source_quotes,
 )
-from subquote_bot.subtitles import Cue, read_cues
+from subquote_bot.subtitles import SUBTITLE_EXTENSIONS, Cue, read_cues
 
 logger = logging.getLogger(__name__)
 
@@ -191,10 +196,98 @@ class PreparedSource:
     subtitle_name: str
     subtitle_sha256: str
     media_fingerprint: str | None
+    audio_track: int | None
+    audio_mode: AudioMode | None
     params_hash: str
     work: str | None
     episode: str | None
     cues: tuple[PreparedCue, ...]
+
+
+class ManifestSource(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    subtitles: NonEmpty | list[NonEmpty]
+    media: NonEmpty | list[NonEmpty] | None = None
+    subtitle_encoding: NonEmpty | None = None
+    include_styles: list[NonEmpty] | None = None
+    exclude_styles: list[NonEmpty] | None = None
+    audio_track: int | None = Field(default=None, ge=0)
+    audio_mode: AudioMode | None = None
+    work: NonEmpty | None = None
+
+    @model_validator(mode="after")
+    def _check_non_empty_paths(self) -> "ManifestSource":
+        if isinstance(self.subtitles, list) and not self.subtitles:
+            raise ValueError("subtitles must not be empty")
+        if isinstance(self.media, list) and not self.media:
+            raise ValueError("media must not be empty")
+        return self
+
+
+class PreprocessManifest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    output: NonEmpty | None = None
+    subtitle_encoding: NonEmpty | None = None
+    include_styles: list[NonEmpty] = Field(default_factory=list)
+    exclude_styles: list[NonEmpty] = Field(default_factory=list)
+    audio_track: int = Field(default=0, ge=0)
+    audio_mode: AudioMode = "voice"
+    sources: list[ManifestSource] = Field(min_length=1)
+
+
+def load_preprocess_manifest(path: Path) -> PreprocessManifest:
+    if not path.is_file():
+        raise ValueError(f"Manifest file not found: {path}")
+    return PreprocessManifest.model_validate(read_document(path))
+
+
+def expand_subtitle_paths(
+    subtitles: Path | Sequence[Path],
+    *,
+    extensions: Collection[str] | None = None,
+) -> list[Path]:
+    """Expand subtitle files and directories (recursively) into a deduplicated list."""
+    items = [subtitles] if isinstance(subtitles, Path) else list(subtitles)
+    if not items:
+        raise ValueError("Provide at least one subtitle file or directory")
+
+    allowed = (
+        frozenset(
+            ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+            for ext in extensions
+        )
+        if extensions is not None
+        else SUBTITLE_EXTENSIONS
+    )
+
+    expanded: list[Path] = []
+    seen: set[Path] = set()
+    for item in items:
+        if not item.exists():
+            raise ValueError(f"Subtitle path not found: {item}")
+        if item.is_dir():
+            matches = sorted(
+                path
+                for path in item.rglob("*")
+                if path.is_file() and path.suffix.lower() in allowed
+            )
+            if not matches:
+                raise ValueError(f"No subtitle files found in directory: {item}")
+            for match in matches:
+                resolved = match.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    expanded.append(match)
+        elif item.is_file():
+            resolved = item.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                expanded.append(item)
+        else:
+            raise ValueError(f"Subtitle path is not a file or directory: {item}")
+    return expanded
 
 
 def _guess_source_metadata(path: Path) -> tuple[str | None, str | None]:
@@ -286,10 +379,11 @@ def match_media(subtitle: Path, candidates: Sequence[Path]) -> Path:
     return matched
 
 
-def _media_files_in_dir(directory: Path) -> list[Path]:
+def _media_files_in_dir(directory: Path, *, recursive: bool = False) -> list[Path]:
+    entries = directory.rglob("*") if recursive else directory.iterdir()
     return sorted(
         path
-        for path in directory.iterdir()
+        for path in entries
         if path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS
     )
 
@@ -331,7 +425,7 @@ def resolve_media_pairs(
     candidates: list[Path] = []
     for item in media_inputs:
         if item.is_dir():
-            candidates.extend(_media_files_in_dir(item))
+            candidates.extend(_media_files_in_dir(item, recursive=True))
         elif item.is_file():
             candidates.append(item)
         else:
@@ -388,7 +482,7 @@ def _params_hash(
 
 
 def _subtitle_name(subtitle: Path) -> str:
-    return normalize("NFC", subtitle.name)
+    return normalize("NFC", subtitle.resolve().name)
 
 
 def extract_clip(
@@ -516,10 +610,9 @@ def _validate_output_dir(output: Path) -> None:
         )
 
 
-def preprocess(
+def _prepare_sources(
     *,
     subtitles: Path | Sequence[Path],
-    output: Path,
     media: Path | Sequence[Path] | None = None,
     audio_track: int = 0,
     subtitle_encoding: str | None = None,
@@ -527,37 +620,31 @@ def preprocess(
     exclude_styles: Sequence[str] | None = None,
     audio_mode: AudioMode = "voice",
     work: str | None = None,
-    force: bool = False,
-    workers: int = 1,
-) -> Path:
+    seen_names: set[str] | None = None,
+) -> list[PreparedSource]:
     if audio_track < 0:
         raise ValueError("--audio-track must be zero or greater")
     if audio_mode not in AUDIO_MODE_EXTENSIONS:
         raise ValueError("audio_mode must be 'voice' or 'audio'")
-    if workers < 1:
-        raise ValueError("--workers must be 1 or greater")
     work_override = work.strip() if work is not None else None
     if work is not None and not work_override:
         raise ValueError("--work cannot be empty")
 
-    output = output.resolve()
-    _validate_output_dir(output)
-
-    subtitle_paths = [subtitles] if isinstance(subtitles, Path) else list(subtitles)
+    subtitle_paths = expand_subtitle_paths(subtitles)
     pairs = resolve_media_pairs(subtitle_paths, media)
 
     prepared_sources: list[PreparedSource] = []
-    seen_names: set[str] = set()
+    names = seen_names if seen_names is not None else set()
     for subtitle, media_path in pairs:
         metadata_source = media_path if media_path is not None else subtitle
         guessed_work, episode = _guess_source_metadata(metadata_source)
         resolved_work = work_override if work_override is not None else guessed_work
         name = _subtitle_name(subtitle)
-        if name in seen_names:
+        if name in names:
             raise ValueError(
                 f"Duplicate subtitle filename {name!r} in the same preprocess run"
             )
-        seen_names.add(name)
+        names.add(name)
 
         cues = read_cues(
             subtitle,
@@ -591,6 +678,10 @@ def preprocess(
         if not valid_cues:
             continue
 
+        source_audio_track = audio_track if media_path is not None else None
+        source_audio_mode: AudioMode | None = (
+            audio_mode if media_path is not None else None
+        )
         prepared_sources.append(
             PreparedSource(
                 subtitle=subtitle,
@@ -600,12 +691,14 @@ def preprocess(
                 media_fingerprint=(
                     _media_fingerprint(media_path) if media_path is not None else None
                 ),
+                audio_track=source_audio_track,
+                audio_mode=source_audio_mode,
                 params_hash=_params_hash(
                     subtitle_encoding=subtitle_encoding,
                     include_styles=include_styles,
                     exclude_styles=exclude_styles,
-                    audio_track=audio_track if media_path is not None else None,
-                    audio_mode=audio_mode if media_path is not None else None,
+                    audio_track=source_audio_track,
+                    audio_mode=source_audio_mode,
                     work=resolved_work,
                     episode=episode,
                 ),
@@ -614,9 +707,24 @@ def preprocess(
                 cues=tuple(valid_cues),
             )
         )
+    return prepared_sources
 
+
+def _commit_sources(
+    prepared_sources: Sequence[PreparedSource],
+    *,
+    output: Path,
+    force: bool = False,
+    workers: int = 1,
+    prune: bool = False,
+) -> Path:
+    if workers < 1:
+        raise ValueError("--workers must be 1 or greater")
     if not prepared_sources:
         raise ValueError("No valid subtitle cues found")
+
+    output = output.resolve()
+    _validate_output_dir(output)
 
     created_output = not output.exists()
     output.mkdir(parents=True, exist_ok=True)
@@ -628,10 +736,8 @@ def preprocess(
         with closing(init_catalog_db(db_path)) as conn:
             for source in prepared_sources:
                 existing = get_source(conn, source.subtitle_name)
-                source_audio_track = audio_track if source.media is not None else None
-                source_audio_mode: AudioMode | None = (
-                    audio_mode if source.media is not None else None
-                )
+                source_audio_track = source.audio_track
+                source_audio_mode = source.audio_mode
                 if (
                     existing is not None
                     and not force
@@ -663,6 +769,8 @@ def preprocess(
                 to_extract: list[tuple[int, Cue]] = []
 
                 if source.media is not None:
+                    assert source_audio_track is not None
+                    assert source_audio_mode is not None
                     for idx, prepared_cue in enumerate(source.cues):
                         range_key = (prepared_cue.cue.start, prepared_cue.cue.end)
                         reused = reusable_clips.get(range_key)
@@ -679,9 +787,9 @@ def preprocess(
                             for done_count, (idx, cue) in enumerate(to_extract, 1):
                                 clip_results[idx] = _extract_and_store_clip(
                                     media=media_path,
-                                    audio_track=audio_track,
+                                    audio_track=source_audio_track,
                                     cue=cue,
-                                    audio_mode=audio_mode,
+                                    audio_mode=source_audio_mode,
                                     output_dir=output,
                                     tmp_dir=tmp_dir,
                                 )
@@ -699,9 +807,9 @@ def preprocess(
                                         executor.submit(
                                             _extract_and_store_clip,
                                             media=media_path,
-                                            audio_track=audio_track,
+                                            audio_track=source_audio_track,
                                             cue=cue,
-                                            audio_mode=audio_mode,
+                                            audio_mode=source_audio_mode,
                                             output_dir=output,
                                             tmp_dir=tmp_dir,
                                         ),
@@ -770,6 +878,20 @@ def preprocess(
                 )
                 committed_sources += 1
 
+            if prune:
+                pruned_sources, pruned_quotes = prune_sources(
+                    conn,
+                    keep_subtitle_names={
+                        source.subtitle_name for source in prepared_sources
+                    },
+                )
+                if pruned_sources:
+                    logger.info(
+                        "Pruned %d stale source(s) and %d quote(s)",
+                        pruned_sources,
+                        pruned_quotes,
+                    )
+
         return db_path
     except Exception:
         if created_output and committed_sources == 0:
@@ -778,3 +900,130 @@ def preprocess(
     finally:
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def preprocess(
+    *,
+    subtitles: Path | Sequence[Path],
+    output: Path,
+    media: Path | Sequence[Path] | None = None,
+    audio_track: int = 0,
+    subtitle_encoding: str | None = None,
+    include_styles: Sequence[str] | None = None,
+    exclude_styles: Sequence[str] | None = None,
+    audio_mode: AudioMode = "voice",
+    work: str | None = None,
+    force: bool = False,
+    workers: int = 1,
+    prune: bool = False,
+) -> Path:
+    if workers < 1:
+        raise ValueError("--workers must be 1 or greater")
+    output = output.resolve()
+    _validate_output_dir(output)
+    prepared_sources = _prepare_sources(
+        subtitles=subtitles,
+        media=media,
+        audio_track=audio_track,
+        subtitle_encoding=subtitle_encoding,
+        include_styles=include_styles,
+        exclude_styles=exclude_styles,
+        audio_mode=audio_mode,
+        work=work,
+    )
+    return _commit_sources(
+        prepared_sources,
+        output=output,
+        force=force,
+        workers=workers,
+        prune=prune,
+    )
+
+
+def _resolve_manifest_paths(raw: str | Sequence[str], base_dir: Path) -> list[Path]:
+    values = [raw] if isinstance(raw, str) else list(raw)
+    paths: list[Path] = []
+    for value in values:
+        path = Path(value)
+        paths.append(path if path.is_absolute() else base_dir / path)
+    return paths
+
+
+def preprocess_manifest(
+    *,
+    manifest: Path,
+    output: Path | None = None,
+    force: bool = False,
+    workers: int = 1,
+    prune: bool = False,
+) -> Path:
+    if workers < 1:
+        raise ValueError("--workers must be 1 or greater")
+    resolved_manifest = manifest.resolve()
+    parsed = load_preprocess_manifest(resolved_manifest)
+    manifest_dir = resolved_manifest.parent
+
+    if output is not None:
+        target_output = output.resolve()
+    elif parsed.output is not None:
+        configured = Path(parsed.output)
+        target_output = (
+            configured.resolve()
+            if configured.is_absolute()
+            else (manifest_dir / configured).resolve()
+        )
+    else:
+        raise ValueError("Specify --output or set 'output' in the manifest")
+
+    _validate_output_dir(target_output)
+
+    prepared_sources: list[PreparedSource] = []
+    seen_names: set[str] = set()
+    for entry in parsed.sources:
+        subtitle_paths = _resolve_manifest_paths(entry.subtitles, manifest_dir)
+        media_paths = (
+            _resolve_manifest_paths(entry.media, manifest_dir)
+            if entry.media is not None
+            else None
+        )
+        prepared_sources.extend(
+            _prepare_sources(
+                subtitles=subtitle_paths,
+                media=media_paths,
+                audio_track=(
+                    entry.audio_track
+                    if entry.audio_track is not None
+                    else parsed.audio_track
+                ),
+                subtitle_encoding=(
+                    entry.subtitle_encoding
+                    if entry.subtitle_encoding is not None
+                    else parsed.subtitle_encoding
+                ),
+                include_styles=(
+                    entry.include_styles
+                    if entry.include_styles is not None
+                    else parsed.include_styles
+                ),
+                exclude_styles=(
+                    entry.exclude_styles
+                    if entry.exclude_styles is not None
+                    else parsed.exclude_styles
+                ),
+                audio_mode=(
+                    entry.audio_mode
+                    if entry.audio_mode is not None
+                    else parsed.audio_mode
+                ),
+                work=entry.work,
+                seen_names=seen_names,
+            )
+        )
+
+    return _commit_sources(
+        prepared_sources,
+        output=target_output,
+        force=force,
+        workers=workers,
+        prune=prune,
+    )

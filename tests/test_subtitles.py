@@ -6,7 +6,7 @@ import pytest
 from subquote_bot.bot import Catalog
 from subquote_bot.cli import main
 from subquote_bot.config import Quote, load_catalog
-from subquote_bot.subtitles import Cue, read_cues
+from subquote_bot.subtitles import Cue, StyleSummary, inspect_ass_styles, read_cues
 
 SRT = """1
 00:00:00,200 --> 00:00:00,700
@@ -231,3 +231,29 @@ def test_ass_style_filters(tmp_path: Path, monkeypatch, capsys):
     )
     main()
     assert "Quotes: 2, audio: 0" in capsys.readouterr().out
+
+
+def test_inspect_ass_styles_aggregates_across_files(tmp_path: Path):
+    ep1 = tmp_path / "ep01.ass"
+    ep1.write_text(
+        "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.10,0:00:01.00,OPCN,,0,0,0,,OP line 1\n"
+        "Dialogue: 0,0:00:01.10,0:00:02.00,OPCN,,0,0,0,,OP line 2\n"
+        "Dialogue: 0,0:00:02.10,0:00:03.00,Text - CN,,0,0,0,,Dialogue 1\n",
+        encoding="utf-8",
+    )
+    ep2 = tmp_path / "ep02.ass"
+    ep2.write_text(
+        "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.10,0:00:01.00,Text - CN,,0,0,0,,Dialogue 2\n"
+        "Dialogue: 0,0:00:01.10,0:00:02.00,Note,,0,0,0,,Footnote\n",
+        encoding="utf-8",
+    )
+
+    assert inspect_ass_styles([ep1, ep2]) == [
+        StyleSummary(style="OPCN", cue_count=2, file_count=1, sample="OP line 1"),
+        StyleSummary(style="Text - CN", cue_count=2, file_count=2, sample="Dialogue 1"),
+        StyleSummary(style="Note", cue_count=1, file_count=1, sample="Footnote"),
+    ]

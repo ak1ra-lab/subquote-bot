@@ -2,14 +2,14 @@
 
 ## 环境要求与用法
 
-`preprocess` 会为每条有效字幕切出一个语音或音频文件，并生成基于 SQLite 的语录目录（包含 `catalog.sqlite3` 以及分桶存放在 `clips/` 下的切片文件）。它支持同时传入一个或多个 `.srt`、`.ass` 或 `.lrc` 文件（可配合 shell glob），并且可以对同一个 `--output` 目录**反复执行**以增量追加新番或更新已有剧集。需要 PATH 中有 FFmpeg；语音条模式需要 `libopus`，音频卡片模式需要 `libmp3lame`。
+`preprocess` 会为每条有效字幕切出一个语音或音频文件，并生成基于 SQLite 的语录目录（包含 `catalog.sqlite3` 以及分桶存放在 `clips/` 下的切片文件）。它支持同时传入一个或多个 `.srt`、`.ass`、`.lrc` 文件或目录（自动递归扫描），也支持通过声明式 `--manifest` 配置文件批量构建，并且可以对同一个 `--output` 目录**反复执行**以增量追加新番或更新已有剧集。需要 PATH 中有 FFmpeg；语音条模式需要 `libopus`，音频卡片模式需要 `libmp3lame`。
 
 预处理完全离线：不会发送 Telegram 消息，生成的目录文件只包含语录和媒体设置（不含 token、上传聊天 ID 或 URL 前缀）。单机器人可直接配合 `BOT_TOKEN` 或 `--token` 使用该目录，也可以在多机器人服务配置中引用它。
 
 ```bash
-# 自动匹配每集字幕同目录下的媒体，输出 .ogg 语音条
+# 自动递归扫描目录中的字幕并匹配同目录媒体，输出 .ogg 语音条
 uv run subquote-bot preprocess \
-  --subtitles series_a/*.ass \
+  --subtitles series_a/ \
   --output config/anime
 
 # 向同一目录追加另一部番剧，指定作品名并开启 4 线程并行切片
@@ -25,6 +25,11 @@ uv run subquote-bot preprocess \
   --media episode01.mkv \
   --audio-mode audio \
   --output config/episode01
+
+# 按声明式 manifest 重建目录，并清理已从清单中移除的来源
+uv run subquote-bot preprocess \
+  --manifest manifest.toml \
+  --prune
 
 uv run subquote-bot --config config/anime/catalog.sqlite3 --check
 ```
@@ -65,13 +70,47 @@ Telegram 不支持任意字号，因此机器人使用 HTML 解析模式发送�
 
 无效时间段（如时长为 0、起止倒置或起始为负）会输出警告并跳过。如果所有字幕都无效，不会创建输出目录。
 
+## 声明式清单（Manifest）与 ASS 样式检视
+
+不同字幕组对正文使用的 ASS 样式名各不相同（如 `Default`、`*Default`、`Text - CN`），而 OP/ED 卡拉 OK 特效往往有上千条事件。编写过滤规则前，可以先用 `subquote-bot styles` 快速汇总文件或目录下所有 ASS 的样式、条数与样例台词：
+
+```bash
+uv run subquote-bot styles subs/
+```
+
+为了让多部番剧的目录可复现、易于重建，可以把各部番的路径与样式配置写入 TOML、YAML 或 JSON 清单，再交给 `preprocess --manifest` 执行：
+
+```toml
+# 可选的顶层默认值，对所有 [[sources]] 生效
+output = "config/anime"
+include_styles = ["Default"]
+# audio_mode = "voice"
+# audio_track = 0
+
+[[sources]]
+subtitles = "subs/series-a"
+# 继承顶层 include_styles = ["Default"]
+
+[[sources]]
+subtitles = "subs/series-b"
+include_styles = ["Text - CN", "Text - CN - UP"]
+work = "番剧 B"
+
+[[sources]]
+subtitles = ["subs/series-c/ep01.ass", "subs/series-c/ep02.ass"]
+include_styles = [] # 显式覆盖顶层默认值，保留全部样式
+```
+
+清单中相对路径的 `output`、`subtitles` 和 `media` 均相对于清单文件所在目录解析。命令行传入 `--output` 可覆盖清单中的 `output`；搭配 `--prune` 会删除 `catalog.sqlite3` 中不在本次运行范围内的旧来源。
+
 ## 增量追加与重复执行
 
-`catalog.sqlite3` 会按经过 Unicode 规范化的字幕文件名（`subtitle_name`）记录每集字幕的 SHA-256、媒体快速指纹以及预处理参数：
+`catalog.sqlite3` 会按经 Unicode 规范化的字幕文件名（`subtitle_name`）记录每集字幕的 SHA-256、媒体快速指纹以及预处理参数：
 
-- **字幕、媒体与参数均未变化**：即使移动了字幕所在目录，也会直接跳过该集，不调用 FFmpeg。
+- **字幕、媒体与参数均未变化**：直接跳过该集，不调用 FFmpeg；即使把字幕移动到其他父目录也不会重复导入。
 - **仅修改字幕文本、ASS 样式过滤或 `--work`**（媒体、音轨和音频模式未变）：按 `(start, end)` 时间段直接复用磁盘已有切片，跳过 FFmpeg，仅在单事务内原子替换该集语录。
 - **新增剧集或新番剧**：直接追加写入 `catalog.sqlite3`，不影响已有数据；由于使用 WAL 模式，运行中的机器人无需重启即可搜到新追加的语录。
+- **`--prune`**：移除数据库中不在本次运行内的旧来源（适合搭配 `--manifest` 做声明式重建）。
 - **`--force`**：忽略指纹缓存，强制重新切片并更新。
 - **`--workers N`**：使用 `N` 个并发线程执行 FFmpeg 切片，大幅加快多部番剧处理速度。
 

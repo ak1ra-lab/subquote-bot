@@ -1,4 +1,7 @@
 ---
+# Tags:
+#   - catalog: Sync bot catalogs and clips, validate offline, and restart if changed
+#              (skips package build/install, user/group setup, and unit rendering).
 - name: "Deploy subquote-bot"
   hosts: '{{ subquote_bot_hosts | default("subquote_bot") }}'
   gather_facts: true
@@ -27,6 +30,8 @@
 
   tasks:
     - name: "Validate subquote_bot_bots input"
+      tags:
+        - "always"
       ansible.builtin.assert:
         that:
           - _subquote_bot_bots is mapping
@@ -34,6 +39,8 @@
         fail_msg: "Define at least one entry in subquote_bot_bots."
 
     - name: "Validate bot definitions"
+      tags:
+        - "always"
       ansible.builtin.assert:
         that:
           - subquote_bot_entry.key is ansible.builtin.regex('^[A-Za-z0-9._-]+$')
@@ -93,6 +100,8 @@
         mode: "0700"
 
     - name: "Ensure bot state directories exist"
+      tags:
+        - "catalog"
       ansible.builtin.file:
         path: '{{ [_subquote_bot_state_root, subquote_bot_entry.key] | ansible.builtin.path_join }}'
         state: directory
@@ -118,12 +127,15 @@
     # NOTE: ansible.posix.synchronize invokes local rsync over SSH and bypasses
     # Ansible's become password prompt. Non-root SSH users therefore require
     # passwordless sudo (NOPASSWD) on the target host, and rsync must exist on
-    # both the control node and target host. Only catalog.sqlite3 is synced;
-    # all other *.sqlite3* files (upload caches and WAL/SHM/journal sidecars)
-    # and clips/.tmp/ are excluded so delete=true only prunes old clips without
-    # disturbing a running WAL catalog or breaking idempotence. The active
-    # upload cache lives beside bots.yaml in the state root.
+    # both the control node and target host. Only each bot's configured
+    # catalog_file (default catalog.sqlite3) is synced; all other *.sqlite3*
+    # files (upload caches and WAL/SHM/journal sidecars) and clips/.tmp/ are
+    # excluded so delete=true only prunes old clips without disturbing a running
+    # WAL catalog or breaking idempotence. The active upload cache lives beside
+    # bots.yaml in the state root.
     - name: "Synchronize bot catalogs and clips to remote host"
+      tags:
+        - "catalog"
       ansible.posix.synchronize:
         src: >-
           {{
@@ -140,7 +152,7 @@
         rsync_opts:
           - '--chown={{ _subquote_bot_user }}:{{ _subquote_bot_group }}'
           - "--chmod=D0700,F0600"
-          - "--include=catalog.sqlite3"
+          - '--include={{ subquote_bot_entry.value["catalog_file"] | default("catalog.sqlite3") }}'
           - "--exclude=*.sqlite3*"
           - "--exclude=clips/.tmp/"
       loop: '{{ _subquote_bot_bots | ansible.builtin.dict2items }}'
@@ -189,12 +201,9 @@
       notify:
         - "Restart subquote-bot service"
 
-    - name: "Remove legacy bots.toml service configuration"
-      ansible.builtin.file:
-        path: '{{ [_subquote_bot_state_root, "bots.toml"] | ansible.builtin.path_join }}'
-        state: absent
-
     - name: "Validate subquote-bot configuration offline before starting service"
+      tags:
+        - "catalog"
       when: not ansible_check_mode
       become: true
       become_user: '{{ _subquote_bot_user }}'

@@ -16,8 +16,8 @@ from subquote_bot import preprocess as preprocess_module
 from subquote_bot.bot import build_application
 from subquote_bot.cli import main
 from subquote_bot.config import BotConfig, Quote, load_catalog
-from subquote_bot.preprocess import match_media, preprocess
-from subquote_bot.store import CATALOG_DB_FILENAME, open_quote_store
+from subquote_bot.preprocess import match_media, preprocess, preprocess_manifest
+from subquote_bot.store import CATALOG_DB_FILENAME, connect_catalog_db, open_quote_store
 
 DIALOGUE_SRT = """1
 00:00:00,200 --> 00:00:00,700
@@ -696,3 +696,111 @@ def test_preprocess_mixed_media_and_text_only(tmp_path: Path, caplog):
         ),
         Quote("Text only", episode="E02", timestamp="00:00:00"),
     ]
+
+
+def test_preprocess_subtitle_name_identity_and_directory_rglob(tmp_path: Path):
+    dir_a = tmp_path / "old_folder"
+    nested = dir_a / "season1"
+    nested.mkdir(parents=True)
+    sub1 = nested / "Show.E01.srt"
+    sub1.write_text("1\n00:00:00,200 --> 00:00:00,700\nLine one\n", encoding="utf-8")
+    (dir_a / "notes.txt").write_text("ignore me", encoding="utf-8")
+
+    output = tmp_path / "catalog"
+    db_path = preprocess(subtitles=dir_a, output=output)
+
+    with closing(connect_catalog_db(db_path, read_only=True)) as conn:
+        names = [
+            row[0]
+            for row in conn.execute("SELECT subtitle_name FROM sources").fetchall()
+        ]
+    assert names == ["Show.E01.srt"]
+
+    # Relocating the subtitle into a differently named parent directory keeps
+    # the same subtitle_name and updates in place without duplicating entries.
+    dir_b = tmp_path / "renamed_folder"
+    dir_b.mkdir()
+    moved = dir_b / "Show.E01.srt"
+    moved.write_text(sub1.read_text(encoding="utf-8"), encoding="utf-8")
+    preprocess(subtitles=dir_b, output=output)
+
+    assert len(load_all_quotes(db_path)) == 1
+    with closing(connect_catalog_db(db_path, read_only=True)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0] == 1
+
+    # Empty directories fail cleanly.
+    empty = tmp_path / "empty_subs"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="No subtitle files found"):
+        preprocess(subtitles=empty, output=output)
+
+
+def test_preprocess_manifest_per_source_styles_and_prune(tmp_path: Path):
+    subs_root = tmp_path / "subs"
+    series_a = subs_root / "series_a"
+    series_b = subs_root / "series_b"
+    series_a.mkdir(parents=True)
+    series_b.mkdir(parents=True)
+
+    (series_a / "Alpha.E01.ass").write_text(
+        "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.10,0:00:01.00,OPCN,,0,0,0,,OP lyric\n"
+        "Dialogue: 0,0:00:01.10,0:00:02.00,Text - CN,,0,0,0,,Alpha main line\n",
+        encoding="utf-8",
+    )
+    (series_b / "Beta.E01.ass").write_text(
+        "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.10,0:00:01.00,Default,,0,0,0,,Beta default line\n"
+        "Dialogue: 0,0:00:01.10,0:00:02.00,Comment,,0,0,0,,Beta note\n",
+        encoding="utf-8",
+    )
+
+    manifest = tmp_path / "manifest.toml"
+    manifest.write_text(
+        'output = "out"\n'
+        'include_styles = ["Default"]\n\n'
+        "[[sources]]\n"
+        'subtitles = "subs/series_a"\n'
+        'include_styles = ["Text - CN"]\n'
+        'work = "Series Alpha"\n\n'
+        "[[sources]]\n"
+        'subtitles = ["subs/series_b"]\n',
+        encoding="utf-8",
+    )
+
+    db_path = preprocess_manifest(manifest=manifest)
+    assert db_path == (tmp_path / "out" / CATALOG_DB_FILENAME).resolve()
+    quotes = load_all_quotes(db_path)
+    assert [(q.text, q.work, q.episode) for q in quotes] == [
+        ("Alpha main line", "Series Alpha", "E01"),
+        ("Beta default line", "Beta", "E01"),
+    ]
+
+    # Explicit include_styles = [] overrides top-level default; --prune removes dropped sources.
+    manifest.write_text(
+        'output = "out"\n'
+        'include_styles = ["Default"]\n\n'
+        "[[sources]]\n"
+        'subtitles = "subs/series_b"\n'
+        "include_styles = []\n",
+        encoding="utf-8",
+    )
+    preprocess_manifest(manifest=manifest, prune=True)
+    pruned_quotes = load_all_quotes(db_path)
+    assert [q.text for q in pruned_quotes] == ["Beta default line", "Beta note"]
+
+    # Missing output both in manifest and CLI raises clearly.
+    no_out_manifest = tmp_path / "no_out.yaml"
+    no_out_manifest.write_text(
+        "sources:\n  - subtitles: subs/series_b\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="--output"):
+        preprocess_manifest(manifest=no_out_manifest)
+
+    # CLI output override works with YAML manifests too.
+    override_out = tmp_path / "yaml_out"
+    db_path_yaml = preprocess_manifest(manifest=no_out_manifest, output=override_out)
+    assert db_path_yaml == (override_out / CATALOG_DB_FILENAME).resolve()
+    assert len(load_all_quotes(db_path_yaml)) == 2

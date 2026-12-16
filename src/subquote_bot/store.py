@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 import sqlite3
 import threading
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -422,6 +422,29 @@ def remove_sources(
                     (subtitle_name,),
                 ).fetchall()
             ]
+        if not source_ids:
+            return 0, 0
+        placeholders = ",".join("?" for _ in source_ids)
+        quotes_deleted = conn.execute(
+            f"DELETE FROM quotes WHERE source_id IN ({placeholders})", source_ids
+        ).rowcount
+        sources_deleted = conn.execute(
+            f"DELETE FROM sources WHERE id IN ({placeholders})", source_ids
+        ).rowcount
+    return int(sources_deleted), int(quotes_deleted)
+
+
+def prune_sources(
+    conn: sqlite3.Connection, *, keep_subtitle_names: Collection[str]
+) -> tuple[int, int]:
+    """Delete sources whose subtitle_name is not in keep_subtitle_names."""
+    keep = set(keep_subtitle_names)
+    with conn:
+        source_ids = [
+            int(row[0])
+            for row in conn.execute("SELECT id, subtitle_name FROM sources").fetchall()
+            if str(row[1]) not in keep
+        ]
         if not source_ids:
             return 0, 0
         placeholders = ",".join("?" for _ in source_ids)

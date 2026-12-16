@@ -16,6 +16,7 @@ from subquote_bot.store import (
     list_work_stats,
     open_quote_store,
     optimize_catalog_db,
+    prune_sources,
     remove_sources,
     replace_source_quotes,
 )
@@ -344,4 +345,16 @@ def test_catalog_db_validation_and_management_helpers(tmp_path: Path):
         assert list_referenced_audio_paths(conn) == set()
         optimize_catalog_db(conn)
 
+    assert inspect_catalog_db(db_path) == (2, 0)
+
+
+def test_prune_sources_keeps_only_listed_names(tmp_path: Path):
+    db_path = tmp_path / CATALOG_DB_FILENAME
+    _seed_sample_db(db_path)
+    with closing(init_catalog_db(db_path)) as conn:
+        pruned_sources, pruned_quotes = prune_sources(
+            conn, keep_subtitle_names={"Bocchi_ep01.ass"}
+        )
+        assert (pruned_sources, pruned_quotes) == (1, 3)
+        assert prune_sources(conn, keep_subtitle_names={"Bocchi_ep01.ass"}) == (0, 0)
     assert inspect_catalog_db(db_path) == (2, 0)

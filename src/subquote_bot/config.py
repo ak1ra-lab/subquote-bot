@@ -203,7 +203,7 @@ class BotConfig:
     catalog: CatalogConfig
 
 
-def _read_document(path: Path) -> object:
+def read_document(path: Path) -> object:
     source = path.read_text(encoding="utf-8-sig")
     match path.suffix.lower():
         case ".toml":
@@ -233,7 +233,7 @@ def _is_catalog_db_path(path: Path) -> bool:
 def _load_catalog_settings(path: Path) -> CatalogSettings:
     if _is_catalog_db_path(path):
         return CatalogSettings(quotes_db=path.name)
-    return CatalogSettings.model_validate(_read_document(path))
+    return CatalogSettings.model_validate(read_document(path))
 
 
 def _apply_bot_overrides(
@@ -503,7 +503,7 @@ def load_bot_configs(
     if _is_catalog_db_path(config_path):
         settings = _load_catalog_settings(config_path)
     else:
-        document = _read_document(config_path)
+        document = read_document(config_path)
         if isinstance(document, dict) and "bots" in document:
             if isinstance(document["bots"], list):
                 raise ValueError(

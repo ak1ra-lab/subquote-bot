@@ -25,6 +25,8 @@ just test
 just coverage
 just docs-serve
 just docs-build
+just deploy         # full Ansible deployment (requires ansible/inventory.yml)
+just sync-catalog   # sync only bot catalogs/clips via Ansible --tags catalog
 ```
 
 Run `just --list` to see all recipes.
@@ -46,4 +48,6 @@ with:
 ```bash
 just docs-serve
 just docs-build
+just deploy         # full Ansible deployment (requires ansible/inventory.yml)
+just sync-catalog   # sync only bot catalogs/clips via Ansible --tags catalog
 ```

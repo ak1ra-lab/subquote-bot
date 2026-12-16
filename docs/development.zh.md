@@ -23,6 +23,8 @@ just test
 just coverage
 just docs-serve
 just docs-build
+just deploy         # 通过 Ansible 完整部署（需要 ansible/inventory.yml）
+just sync-catalog   # 仅通过 Ansible --tags catalog 同步语录库与切片
 ```
 
 运行 `just --list` 可以查看全部配方。
@@ -38,4 +40,6 @@ just docs-build
 ```bash
 just docs-serve
 just docs-build
+just deploy         # 通过 Ansible 完整部署（需要 ansible/inventory.yml）
+just sync-catalog   # 仅通过 Ansible --tags catalog 同步语录库与切片
 ```
