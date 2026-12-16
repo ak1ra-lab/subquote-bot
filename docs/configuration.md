@@ -103,6 +103,33 @@ styles.
 See [Preprocessing](preprocessing.md) to cut timed clips from subtitles instead
 of sending them as text.
 
+## Bot commands
+
+The bot registers its slash commands automatically and answers them in private
+chats and in groups where it is a member. Inline mode remains the main way to
+search and send quotes; commands are convenience and inspection helpers:
+
+- `/start` — short introduction and inline usage examples.
+- `/help` — command reference and search tips.
+- `/stats` — total quotes, audio clips, sources, and a per-work breakdown (up to
+  20 work groups are shown). Set `admin_ids` to restrict this command to
+  specific Telegram user IDs; when omitted it is available to everyone.
+- `/works [page]` — browse all work groups with quote/audio counts, 25 per page.
+- `/random [keywords]` — immediately send one random quote, optionally filtered
+  with the same keyword search syntax as inline mode. Local clips upload lazily;
+  if an upload or send fails, the bot falls back to sending the quote text.
+- `/id` — show the current chat ID and your user ID. Send it in a private chat
+  with the bot to obtain the chat ID for `upload_chat_id`.
+
+Commands are read-only and need no extra configuration. Replies follow the
+user's Telegram language code: Chinese for `zh-*` languages, and English by
+default otherwise (including when no language is set). The command menu is
+published with Telegram's `setMyCommands` at startup for the default language
+(English) and `zh`; if those requests fail, the commands still work.
+
+`admin_ids = [123456789]` can be set in a catalog file or on an individual bot
+entry in `bots.toml`.
+
 ## Multiple bots in one process
 
 A service configuration runs several bots in one process so they share the
@@ -134,7 +161,7 @@ Each table key is the bot name used in logs and errors. Names must match
   relative to that catalog's directory.
 - Exactly one of `token_env` (environment variable name) or `token` (literal
   value). Prefer `token_env` so credentials stay out of configuration files.
-- Optional overrides: `upload_chat_id`, `url_prefix`, `page_size`,
+- Optional overrides: `upload_chat_id`, `admin_ids`, `url_prefix`, `page_size`,
   `show_source_in_message`, and `show_source_in_inline` (useful when `catalog`
   points directly at `catalog.sqlite3` with no wrapper config file).
 

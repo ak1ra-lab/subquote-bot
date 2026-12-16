@@ -31,8 +31,11 @@ uv run subquote-bot --config config.toml
 
 You can also pass `--token`. Catalog files contain only quote settings; tokens
 come from the environment, CLI, or a multi-bot service configuration. The bot
-only answers inline queries, so it does not need to be added to a group. Press
-Ctrl+C to stop; restart after changing the catalog.
+answers inline queries and also replies to slash commands (`/start`, `/help`,
+`/stats`, `/works`, `/random`, `/id`) in private chats or groups where it is a
+member; it
+does not need to be added to a group just for inline mode. Press Ctrl+C to stop;
+restart after changing the catalog.
 
 The bot uses long polling and needs no public endpoint. Run one instance per
 token. Starting polling removes any existing webhook. The module entry point

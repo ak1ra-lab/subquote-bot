@@ -7,6 +7,7 @@ import logging
 import signal
 from collections.abc import Mapping, Sequence
 from contextlib import closing
+from html import escape
 from pathlib import Path
 
 from telegram import (
@@ -21,13 +22,38 @@ from telegram import (
 )
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, NetworkError, TelegramError
-from telegram.ext import Application, ContextTypes, InlineQueryHandler
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    InlineQueryHandler,
+)
 
 from subquote_bot.audio import AudioUploader
 from subquote_bot.config import BotConfig, CatalogConfig, Quote, search_key
 from subquote_bot.store import IndexedQuote, QuoteStore, open_quote_store
 
 logger = logging.getLogger(__name__)
+
+_WORKS_PAGE_SIZE = 25
+
+_BOT_COMMANDS_ZH: tuple[tuple[str, str], ...] = (
+    ("start", "开始使用与帮助"),
+    ("help", "查看命令说明"),
+    ("stats", "查看语录库统计"),
+    ("works", "分页浏览作品列表"),
+    ("random", "随机发送一条语录（可加关键词）"),
+    ("id", "查看当前 chat ID 与用户 ID"),
+)
+
+_BOT_COMMANDS_EN: tuple[tuple[str, str], ...] = (
+    ("start", "Get started and see usage"),
+    ("help", "Show command reference"),
+    ("stats", "Show catalog statistics"),
+    ("works", "Browse works by page"),
+    ("random", "Send a random quote (optional keywords)"),
+    ("id", "Show current chat ID and your user ID"),
+)
 
 __all__ = [
     "Catalog",
@@ -50,6 +76,32 @@ def _inline_title(quote: Quote, source: str | None) -> str:
     if len(suffix) >= 64:
         return _truncate(source)
     return f"{_truncate(quote.text, 64 - len(suffix))}{suffix}"
+
+
+def _bot_mention(context: ContextTypes.DEFAULT_TYPE, lang: str = "en") -> str:
+    username = context.bot.username
+    if username:
+        return f"@{escape(username)}"
+    return "机器人" if lang == "zh" else "the bot"
+
+
+def _reply_language(update: Update) -> str:
+    user = update.effective_user
+    code = (user.language_code if user is not None else None) or ""
+    if code.lower().startswith("zh"):
+        return "zh"
+    return "en"
+
+
+async def _reply_html(update: Update, text: str) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+    await message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
 
 
 def make_result(
@@ -119,6 +171,7 @@ class Catalog:
         self._owns_store = store is None
         self.store = store if store is not None else open_quote_store(config)
         self._uploader = uploader
+        self._admin_ids = frozenset(config.admin_ids)
 
     def close(self) -> None:
         if self._owns_store:
@@ -163,6 +216,330 @@ class Catalog:
         """Random results fit on one page. Search results keep their original order."""
         items, next_offset = self.store.search(query, offset, self.page_size)
         return self._build_page_results(items, self._static_file_ids), next_offset
+
+    def _is_admin(self, update: Update) -> bool:
+        if not self._admin_ids:
+            return True
+        user = update.effective_user
+        return user is not None and user.id in self._admin_ids
+
+    async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        lang = _reply_language(update)
+        mention = _bot_mention(context, lang)
+        if lang == "zh":
+            text = (
+                "👋 <b>你好！我是语录机器人。</b>\n\n"
+                f"在任意聊天中输入 <code>{mention}</code> 后加一个空格：\n"
+                "• 直接发送：随机抽取一组语录\n"
+                "• 继续输入关键词：搜索并筛选语录\n\n"
+                f"例如：<code>{mention} 雨 出发</code>\n\n"
+                "发送 /help 查看全部命令。"
+            )
+        else:
+            text = (
+                "👋 <b>Hi! I'm a quote bot.</b>\n\n"
+                f"Type <code>{mention}</code> followed by a space in any chat:\n"
+                "• Send it directly to draw a random set of quotes\n"
+                "• Add keywords to search and filter quotes\n\n"
+                f"Example: <code>{mention} rain sea</code>\n\n"
+                "Send /help to see all commands."
+            )
+        await _reply_html(update, text)
+
+    async def help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        lang = _reply_language(update)
+        mention = _bot_mention(context, lang)
+        if lang == "zh":
+            text = (
+                "<b>使用帮助</b>\n\n"
+                "<b>内联模式</b>\n"
+                f"在任意聊天中输入 <code>{mention}</code> 后加空格，"
+                "可直接随机抽取或输入关键词筛选；"
+                "多个关键词用空格分隔且须全部匹配。\n\n"
+                "<b>命令</b>\n"
+                "/start — 开始使用\n"
+                "/help — 显示此帮助\n"
+                "/stats — 查看语录库统计\n"
+                "/works [页码] — 分页浏览作品列表\n"
+                "/random [关键词] — 随机发送一条语录（可筛选）\n"
+                "/id — 查看当前 chat ID 与你的 user ID"
+            )
+        else:
+            text = (
+                "<b>Help</b>\n\n"
+                "<b>Inline mode</b>\n"
+                f"Type <code>{mention}</code> followed by a space in any chat to "
+                "draw random quotes or filter by keywords; separate multiple "
+                "keywords with spaces and all of them must match.\n\n"
+                "<b>Commands</b>\n"
+                "/start — Get started\n"
+                "/help — Show this help\n"
+                "/stats — Show catalog statistics\n"
+                "/works [page] — Browse works by page\n"
+                "/random [keywords] — Send a random quote (optional filters)\n"
+                "/id — Show the current chat ID and your user ID"
+            )
+        await _reply_html(update, text)
+
+    async def stats(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        lang = _reply_language(update)
+        if not self._is_admin(update):
+            await _reply_html(
+                update,
+                "⛔ 此命令仅管理员可用。"
+                if lang == "zh"
+                else "⛔ This command is restricted to administrators.",
+            )
+            return
+        stats = await asyncio.to_thread(self.store.work_stats)
+        total_sources = sum(item.source_count for item in stats)
+        total_quotes = sum(item.quote_count for item in stats)
+        total_audio = sum(item.audio_count for item in stats)
+        named_works = sum(1 for item in stats if item.work is not None)
+        has_untitled = any(item.work is None for item in stats)
+        shown = stats[:20]
+        if lang == "zh":
+            lines = ["📊 <b>语录库统计</b>", ""]
+            if not stats:
+                lines.append("当前没有语录。")
+            else:
+                summary = f"总计：{total_quotes} 条语录 · {total_audio} 条音频"
+                if total_sources:
+                    summary += f" · {total_sources} 个来源"
+                lines.append(summary)
+                group_parts: list[str] = []
+                if named_works:
+                    group_parts.append(f"{named_works} 部作品")
+                if has_untitled:
+                    group_parts.append("1 组未署名")
+                if group_parts:
+                    lines.append("分组：" + " · ".join(group_parts))
+                lines.append("")
+                for item in shown:
+                    raw_label = item.work if item.work is not None else "（未署名）"
+                    label = escape(_truncate(raw_label, 48))
+                    parts = [
+                        f"{item.quote_count} 条语录",
+                        f"{item.audio_count} 条音频",
+                    ]
+                    if item.source_count:
+                        parts.append(f"{item.source_count} 个来源")
+                    lines.append(f"• <b>{label}</b>：{'，'.join(parts)}")
+                if len(stats) > 20:
+                    lines.extend(["", f"…另有 {len(stats) - 20} 个分组未显示。"])
+        else:
+            lines = ["📊 <b>Catalog statistics</b>", ""]
+            if not stats:
+                lines.append("No quotes in the catalog yet.")
+            else:
+                summary = f"Total: {total_quotes} quotes · {total_audio} audio"
+                if total_sources:
+                    summary += f" · {total_sources} sources"
+                lines.append(summary)
+                group_parts = []
+                if named_works:
+                    group_parts.append(f"{named_works} works")
+                if has_untitled:
+                    group_parts.append("1 untitled group")
+                if group_parts:
+                    lines.append("Groups: " + " · ".join(group_parts))
+                lines.append("")
+                for item in shown:
+                    raw_label = item.work if item.work is not None else "(untitled)"
+                    label = escape(_truncate(raw_label, 48))
+                    parts = [
+                        f"{item.quote_count} quotes",
+                        f"{item.audio_count} audio",
+                    ]
+                    if item.source_count:
+                        parts.append(f"{item.source_count} sources")
+                    lines.append(f"• <b>{label}</b>: {', '.join(parts)}")
+                if len(stats) > 20:
+                    lines.extend(["", f"…and {len(stats) - 20} more groups not shown."])
+        await _reply_html(update, "\n".join(lines))
+
+    async def works(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        lang = _reply_language(update)
+        args = list(context.args or [])
+        if args and (len(args) > 1 or not args[0].isdigit()):
+            await _reply_html(
+                update,
+                "用法：/works [页码]，例如 /works 2。"
+                if lang == "zh"
+                else "Usage: /works [page], e.g. /works 2.",
+            )
+            return
+        page = int(args[0]) if args else 1
+        if page < 1:
+            await _reply_html(
+                update,
+                "页码必须大于 0。"
+                if lang == "zh"
+                else "Page number must be greater than 0.",
+            )
+            return
+        stats = await asyncio.to_thread(self.store.work_stats)
+        if not stats:
+            await _reply_html(
+                update,
+                "语录库中还没有作品。"
+                if lang == "zh"
+                else "No works in the catalog yet.",
+            )
+            return
+        total_pages = max(1, (len(stats) + _WORKS_PAGE_SIZE - 1) // _WORKS_PAGE_SIZE)
+        if page > total_pages:
+            await _reply_html(
+                update,
+                f"第 {page} 页不存在（共 {total_pages} 页）。"
+                if lang == "zh"
+                else f"Page {page} does not exist (total {total_pages} pages).",
+            )
+            return
+        start = (page - 1) * _WORKS_PAGE_SIZE
+        page_items = stats[start : start + _WORKS_PAGE_SIZE]
+        if lang == "zh":
+            lines = [
+                f"📚 <b>作品列表（第 {page}/{total_pages} 页，共 {len(stats)} 组）</b>",
+                "",
+            ]
+            for item in page_items:
+                raw_label = item.work if item.work is not None else "（未署名）"
+                label = escape(_truncate(raw_label, 48))
+                lines.append(
+                    f"• <b>{label}</b>：{item.quote_count} 条语录，"
+                    f"{item.audio_count} 条音频"
+                )
+            nav: list[str] = []
+            if page > 1:
+                nav.append(f"上一页：/works {page - 1}")
+            if page < total_pages:
+                nav.append(f"下一页：/works {page + 1}")
+        else:
+            lines = [
+                f"📚 <b>Works (page {page}/{total_pages}, {len(stats)} groups)</b>",
+                "",
+            ]
+            for item in page_items:
+                raw_label = item.work if item.work is not None else "(untitled)"
+                label = escape(_truncate(raw_label, 48))
+                lines.append(
+                    f"• <b>{label}</b>: {item.quote_count} quotes, "
+                    f"{item.audio_count} audio"
+                )
+            nav = []
+            if page > 1:
+                nav.append(f"Previous: /works {page - 1}")
+            if page < total_pages:
+                nav.append(f"Next: /works {page + 1}")
+        if nav:
+            lines.extend(["", " · ".join(nav)])
+        await _reply_html(update, "\n".join(lines))
+
+    async def chat_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat = update.effective_chat
+        if chat is None:
+            return
+        user = update.effective_user
+        if _reply_language(update) == "zh":
+            lines = ["<b>ID 信息</b>", f"Chat ID: <code>{chat.id}</code>"]
+            if user is not None:
+                lines.append(f"User ID: <code>{user.id}</code>")
+            lines.extend(
+                ["", "本地切片上传可在配置中使用该 Chat ID 作为 upload_chat_id。"]
+            )
+        else:
+            lines = ["<b>ID information</b>", f"Chat ID: <code>{chat.id}</code>"]
+            if user is not None:
+                lines.append(f"User ID: <code>{user.id}</code>")
+            lines.extend(
+                [
+                    "",
+                    "Use this Chat ID as upload_chat_id for local clip uploads.",
+                ]
+            )
+        await _reply_html(update, "\n".join(lines))
+
+    @staticmethod
+    async def _send_quote_audio(
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        quote: Quote,
+        audio: str,
+        caption: str,
+    ) -> bool:
+        try:
+            if quote.audio_mode == "audio":
+                await context.bot.send_audio(
+                    chat_id=chat_id,
+                    audio=audio,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    title=_truncate(quote.text),
+                    performer=(
+                        _truncate(quote.source_text) if quote.source_text else None
+                    ),
+                )
+            else:
+                await context.bot.send_voice(
+                    chat_id=chat_id,
+                    voice=audio,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                )
+        except TelegramError as exc:
+            logger.warning("Failed to send quote audio: %s", exc)
+            return False
+        return True
+
+    async def random_quote(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        chat = update.effective_chat
+        if chat is None:
+            return
+        query = " ".join(context.args or []).strip()
+        item = await asyncio.to_thread(self.store.random_match, query)
+        if item is None:
+            lang = _reply_language(update)
+            if query:
+                notice = (
+                    f"没有找到匹配“{escape(query)}”的语录。"
+                    if lang == "zh"
+                    else f'No quotes matched "{escape(query)}".'
+                )
+            else:
+                notice = (
+                    "没有找到可发送的语录。"
+                    if lang == "zh"
+                    else "No quotes available to send."
+                )
+            await _reply_html(update, notice)
+            return
+        quote = item.quote
+        text = quote.html_text(include_source=self._show_source_in_message)
+        chat_id = chat.id
+        if isinstance(quote.audio, Path):
+            file_ids: Mapping[Quote, str] = {}
+            if self._uploader is not None:
+                file_ids = await self._uploader.resolve_many(
+                    [quote], budget_seconds=30.0
+                )
+            file_id = file_ids.get(quote)
+            if file_id is not None and await self._send_quote_audio(
+                context, chat_id, quote, file_id, text
+            ):
+                return
+            await context.bot.send_message(
+                chat_id=chat_id, text=text, parse_mode=ParseMode.HTML
+            )
+            return
+        if isinstance(quote.audio, str) and quote.audio:
+            if await self._send_quote_audio(context, chat_id, quote, quote.audio, text):
+                return
+        await context.bot.send_message(
+            chat_id=chat_id, text=text, parse_mode=ParseMode.HTML
+        )
 
     async def answer(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.inline_query
@@ -230,6 +607,24 @@ def build_application(config: BotConfig) -> Application:
             uploader=active_uploader,
         )
         app.add_handler(InlineQueryHandler(catalog.answer))
+        app.add_handler(CommandHandler(("start",), catalog.start))
+        app.add_handler(CommandHandler(("help",), catalog.help))
+        app.add_handler(CommandHandler(("stats",), catalog.stats))
+        app.add_handler(CommandHandler(("works",), catalog.works))
+        app.add_handler(CommandHandler(("random",), catalog.random_quote))
+        app.add_handler(CommandHandler(("id",), catalog.chat_id))
+        for language_code, commands in (
+            (None, _BOT_COMMANDS_EN),
+            ("zh", _BOT_COMMANDS_ZH),
+        ):
+            try:
+                await app.bot.set_my_commands(commands, language_code=language_code)
+            except TelegramError as exc:
+                logger.warning(
+                    "Failed to register bot commands for %s: %s",
+                    language_code or "default",
+                    exc,
+                )
         print(
             f"@{app.bot.username} ready with {active_store.count()} quotes",
             flush=True,
@@ -297,7 +692,7 @@ async def run_bots(configs: Sequence[BotConfig]) -> None:
                 app.create_task(app.process_error(error=exc, update=None))
 
             await updater.start_polling(
-                allowed_updates=[Update.INLINE_QUERY],
+                allowed_updates=[Update.INLINE_QUERY, Update.MESSAGE],
                 drop_pending_updates=True,
                 error_callback=error_callback,
             )

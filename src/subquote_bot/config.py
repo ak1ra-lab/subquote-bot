@@ -64,6 +64,7 @@ class CatalogSettings(BaseModel):
     quotes: list[NonEmpty | Entry] = Field(default_factory=list)
     url_prefix: HttpUrl | None = None
     upload_chat_id: int | NonEmpty | None = None
+    admin_ids: list[int] = Field(default_factory=list)
     page_size: int = Field(default=10, ge=1, le=50)
     show_source_in_message: bool = False
     show_source_in_inline: bool = True
@@ -76,6 +77,7 @@ class BotSettings(BaseModel):
     token: SecretStr | None = None
     token_env: NonEmpty | None = None
     upload_chat_id: int | NonEmpty | None = None
+    admin_ids: list[int] | None = None
     url_prefix: HttpUrl | None = None
     page_size: int | None = Field(default=None, ge=1, le=50)
     show_source_in_message: bool | None = None
@@ -194,6 +196,7 @@ class CatalogConfig:
     base_dir: Path | None = None
     url_prefix: str | None = None
     audio_mode: AudioMode | None = None
+    admin_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -240,6 +243,8 @@ def _apply_bot_overrides(
     settings: CatalogSettings, bot: BotSettings
 ) -> CatalogSettings:
     updates: dict[str, object] = {}
+    if bot.admin_ids is not None:
+        updates["admin_ids"] = bot.admin_ids
     if bot.url_prefix is not None:
         updates["url_prefix"] = bot.url_prefix
     if bot.page_size is not None:
@@ -454,6 +459,7 @@ def _build_catalog(
         if settings.url_prefix is not None
         else None,
         audio_mode=settings.audio_mode,
+        admin_ids=tuple(dict.fromkeys(settings.admin_ids)),
     )
 
 

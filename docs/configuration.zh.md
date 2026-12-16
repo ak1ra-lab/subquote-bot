@@ -66,6 +66,21 @@ ASS 样式过滤可在配置中使用 `include_styles` / `exclude_styles`，或�
 
 如需按字幕时间轴切出语音或音频，详见[预处理](preprocessing.md)。
 
+## 机器人命令
+
+机器人会自动注册斜杠命令，并在私聊或已加入的群组中响应。Inline 模式仍是搜索和发送语录的主要方式，命令主要用于快速使用和查看状态：
+
+- `/start`：简短介绍和内联用法示例。
+- `/help`：命令列表与搜索提示。
+- `/stats`：语录、音频、来源总数以及按作品汇总的分组（最多显示 20 组）。配置 `admin_ids` 后仅这些 Telegram 用户 ID 可用；不配置则所有用户可用。
+- `/works [页码]`：分页浏览所有作品分组及语录/音频数量，每页 25 组。
+- `/random [关键词]`：立即发送一条随机语录，可选关键词与内联搜索语法相同。本地切片按需惰性上传；如果上传或发送失败，会退化为发送纯文本。
+- `/id`：显示当前 chat ID 和你的 user ID。在机器人私聊中发送即可获取配置 `upload_chat_id` 所需的会话 ID。
+
+这些命令均为只读，无需额外配置。命令回复会根据用户的 Telegram 语言代码切换：`zh-*` 使用中文，其他语言以及未设置语言时默认使用英文。机器人启动时会通过 Telegram 的 `setMyCommands` 注册默认语言（英文）与 `zh` 的命令菜单；如果请求失败，命令仍可正常使用。
+
+`admin_ids = [123456789]` 可写在语录目录配置文件中，也可写在 `bots.toml` 的单个机器人条目上。
+
 ## 单进程运行多个机器人
 
 服务配置可以在一个进程中同时运行多个机器人，让它们共享 Python 运行时和已加载的库。格式同样是 TOML、YAML 或 JSON，顶层使用以机器人名称为键的 `bots` 表：
@@ -91,7 +106,7 @@ YAML 或 JSON 中对应的是以机器人名称为键的 `bots` mapping。
 
 - `catalog`：语录目录配置文件或 `catalog.sqlite3` 路径，相对于服务配置所在目录；目录内部的路径仍相对于该目录所在目录。
 - `token_env`（环境变量名）或 `token`（字面值）二选一。建议使用 `token_env`，避免把凭据写入配置文件。
-- 可选覆盖项：`upload_chat_id`、`url_prefix`、`page_size`、`show_source_in_message`、`show_source_in_inline`（当 `catalog` 直接指向 `catalog.sqlite3` 时无需额外写一层 `config.json`）。
+- 可选覆盖项：`upload_chat_id`、`admin_ids`、`url_prefix`、`page_size`、`show_source_in_message`、`show_source_in_inline`（当 `catalog` 直接指向 `catalog.sqlite3` 时无需额外写一层 `config.json`）。
 
 同一服务中的所有机器人共享服务配置文件旁的 `subquote-bot.sqlite3` 上传缓存。缓存记录按 Telegram 机器人 ID 区分，每个机器人只使用自己的 `file_id`。
 

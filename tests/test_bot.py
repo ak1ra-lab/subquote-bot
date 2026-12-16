@@ -162,6 +162,8 @@ def test_telegram_round_trip(tmp_path: Path, monkeypatch):
             case "answerInlineQuery":
                 answers.append(request_data.parameters)
                 result = True
+            case "setMyCommands":
+                result = True
             case _:
                 raise AssertionError(url)
         return 200, json.dumps({"ok": True, "result": result}).encode()
@@ -211,6 +213,333 @@ def test_telegram_round_trip(tmp_path: Path, monkeypatch):
     assert performers == ["Weather · 00:00:05", "Weather · 00:00:05"]
 
 
+def test_slash_commands_dispatch(tmp_path: Path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        """
+        page_size = 2
+        quotes = [
+            { text = "月亮 A", work = "Alpha", episode = "E01", timestamp = "00:00:01" },
+            { text = "太阳 B", work = "Beta" },
+        ]
+        """,
+        encoding="utf-8",
+    )
+    config = BotConfig("test", "123:test", load_catalog(config_path=path))
+    messages: list[dict] = []
+    registered_commands: list[dict] = []
+
+    async def request(self, url, request_data, **kwargs):
+        method = url.split("/")[-1]
+        match method:
+            case "getMe":
+                result = {
+                    "id": 123,
+                    "first_name": "Bot",
+                    "username": "test_bot",
+                    "is_bot": True,
+                    "supports_inline_queries": True,
+                }
+            case "setMyCommands":
+                registered_commands.append(request_data.parameters)
+                result = True
+            case "sendMessage":
+                messages.append(request_data.parameters)
+                result = {
+                    "message_id": 1,
+                    "date": 1,
+                    "chat": {"id": 42, "type": "private"},
+                    "text": request_data.parameters.get("text", ""),
+                }
+            case _:
+                raise AssertionError(url)
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    monkeypatch.setattr(HTTPXRequest, "do_request", request)
+
+    def command_update(app, uid: int, text: str, command: str):
+        return Update.de_json(
+            {
+                "update_id": uid,
+                "message": {
+                    "message_id": uid,
+                    "date": 1,
+                    "chat": {"id": 42, "type": "private"},
+                    "from": {
+                        "id": 7,
+                        "is_bot": False,
+                        "first_name": "User",
+                    },
+                    "text": text,
+                    "entities": [
+                        {
+                            "type": "bot_command",
+                            "offset": 0,
+                            "length": len(command),
+                        }
+                    ],
+                },
+            },
+            app.bot,
+        )
+
+    async def scenario():
+        async with build_application(config) as app:
+            assert app.post_init and app.post_shutdown
+            await app.post_init(app)
+            commands = [
+                (1, "/start", "/start"),
+                (2, "/help", "/help"),
+                (3, "/stats", "/stats"),
+                (4, "/id", "/id"),
+                (5, "/works", "/works"),
+                (6, "/random 月亮", "/random"),
+                (7, "/random 不存在", "/random"),
+                (8, "/random", "/random"),
+            ]
+            for uid, text, command in commands:
+                await app.process_update(command_update(app, uid, text, command))
+            await app.post_shutdown(app)
+
+    asyncio.run(scenario())
+    assert len(registered_commands) == 2
+    assert all("works" in str(commands) for commands in registered_commands)
+    assert sum("works" in str(commands) for commands in registered_commands) == 2
+    assert any(
+        commands.get("language_code") == "zh" for commands in registered_commands
+    )
+    assert len(messages) == 8
+    assert "quote bot" in messages[0]["text"]
+    assert "@test_bot" in messages[0]["text"]
+    assert messages[0]["parse_mode"] == "HTML"
+    assert "/stats" in messages[1]["text"]
+    assert "/works [page]" in messages[1]["text"]
+    assert "/random" in messages[1]["text"]
+    stats_text = messages[2]["text"]
+    assert "Total: 2 quotes · 0 audio" in stats_text
+    assert "2 works" in stats_text
+    assert "<b>Alpha</b>" in stats_text
+    assert "<b>Beta</b>" in stats_text
+    assert "Chat ID: <code>42</code>" in messages[3]["text"]
+    assert "User ID: <code>7</code>" in messages[3]["text"]
+    assert "Works (page 1/1, 2 groups)" in messages[4]["text"]
+    assert "<b>Alpha</b>" in messages[4]["text"]
+    assert messages[5]["text"] == "月亮 A"
+    assert messages[5]["parse_mode"] == "HTML"
+    assert 'No quotes matched "不存在"' in messages[6]["text"]
+    assert messages[7]["text"] in {"月亮 A", "太阳 B"}
+
+
+def test_command_localization_admin_and_works_pagination(tmp_path: Path):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "admin_ids": [7],
+                "quotes": [
+                    {"text": f"Quote {index}", "work": f"Work {index:02d}"}
+                    for index in range(30)
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    catalog = Catalog(load_catalog(config_path=path), {})
+
+    async def invoke(
+        method,
+        *,
+        args: tuple[str, ...] = (),
+        user_id: int = 7,
+        language_code: str | None = "zh-CN",
+    ):
+        replies: list[tuple[str, dict]] = []
+
+        async def reply_text(text: str, **kwargs):
+            replies.append((text, kwargs))
+
+        update = SimpleNamespace(
+            effective_message=SimpleNamespace(reply_text=reply_text),
+            effective_chat=SimpleNamespace(id=42),
+            effective_user=SimpleNamespace(id=user_id, language_code=language_code),
+        )
+        context = SimpleNamespace(
+            args=list(args),
+            bot=SimpleNamespace(username="test_bot"),
+        )
+        await method(update, context)
+        return replies
+
+    async def scenario():
+        denied = await invoke(catalog.stats, user_id=8)
+        assert len(denied) == 1
+        assert "仅管理员" in denied[0][0]
+        assert "语录库统计" not in denied[0][0]
+
+        allowed = await invoke(catalog.stats, user_id=7)
+        assert "语录库统计" in allowed[0][0]
+        assert "<b>Work 00</b>" in allowed[0][0]
+
+        english_start = await invoke(catalog.start, user_id=7, language_code="en-US")
+        assert "quote bot" in english_start[0][0]
+        english_help = await invoke(catalog.help, user_id=7, language_code="en")
+        assert "<b>Help</b>" in english_help[0][0]
+        assert "/works [page]" in english_help[0][0]
+        english_stats = await invoke(catalog.stats, user_id=7, language_code="en-GB")
+        assert "Catalog statistics" in english_stats[0][0]
+        assert "<b>Work 00</b>" in english_stats[0][0]
+        english_id = await invoke(catalog.chat_id, user_id=7, language_code="fr")
+        assert "ID information" in english_id[0][0]
+        default_id = await invoke(catalog.chat_id, user_id=7, language_code=None)
+        assert "ID information" in default_id[0][0]
+        chinese_id = await invoke(catalog.chat_id, user_id=7, language_code="zh-CN")
+        assert "ID 信息" in chinese_id[0][0]
+
+        page1 = await invoke(catalog.works, args=("1",), language_code="zh-CN")
+        page1_text = page1[0][0]
+        assert "作品列表（第 1/2 页，共 30 组）" in page1_text
+        assert page1_text.count("• <b>") == 25
+        assert "<b>Work 00</b>" in page1_text
+        assert "<b>Work 24</b>" in page1_text
+        assert "<b>Work 25</b>" not in page1_text
+        assert "下一页：/works 2" in page1_text
+
+        page2 = await invoke(catalog.works, args=("2",), language_code="en-US")
+        page2_text = page2[0][0]
+        assert "Works (page 2/2, 30 groups)" in page2_text
+        assert page2_text.count("• <b>") == 5
+        assert "<b>Work 25</b>" in page2_text
+        assert "<b>Work 29</b>" in page2_text
+        assert "Previous: /works 1" in page2_text
+        assert "Next:" not in page2_text
+
+        invalid = await invoke(catalog.works, args=("abc",))
+        assert "用法：/works" in invalid[0][0]
+        out_of_range = await invoke(catalog.works, args=("3",))
+        assert "第 3 页不存在（共 2 页）" in out_of_range[0][0]
+
+    asyncio.run(scenario())
+
+
+def test_random_command_audio_and_source_metadata(tmp_path: Path, monkeypatch):
+    clip = tmp_path / "voice.ogg"
+    clip.write_bytes(b"voice-data")
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f"""
+        upload_chat_id = 42
+        show_source_in_message = true
+        quotes = [
+            {{text = "本地语音", audio = "{clip}", work = "Weather", timestamp = "00:00:05"}},
+            {{text = "远程音乐", audio = "https://cdn.example.org/song.mp3", work = "Weather"}},
+        ]
+        """,
+        encoding="utf-8",
+    )
+    config = BotConfig("test", "123:test", load_catalog(config_path=path))
+    uploads: list[bytes] = []
+    sent_voices: list[dict] = []
+    sent_audios: list[dict] = []
+
+    async def request(self, url, request_data, **kwargs):
+        method = url.split("/")[-1]
+        match method:
+            case "getMe":
+                result = {
+                    "id": 123,
+                    "first_name": "Bot",
+                    "username": "audio_bot",
+                    "is_bot": True,
+                    "supports_inline_queries": True,
+                }
+            case "setMyCommands":
+                result = True
+            case "sendVoice":
+                if request_data.multipart_data:
+                    uploads.append(request_data.multipart_data["voice"][1])
+                    assert request_data.parameters["chat_id"] == 42
+                else:
+                    sent_voices.append(request_data.parameters)
+                    assert request_data.parameters["chat_id"] == 12
+                result = {
+                    "message_id": 1,
+                    "date": 1,
+                    "chat": {"id": 12, "type": "private"},
+                    "voice": {
+                        "file_id": "voice-file-id",
+                        "file_unique_id": "vid",
+                        "duration": 1,
+                    },
+                }
+            case "sendAudio":
+                sent_audios.append(request_data.parameters)
+                assert request_data.parameters["chat_id"] == 12
+                result = {
+                    "message_id": 2,
+                    "date": 1,
+                    "chat": {"id": 12, "type": "private"},
+                    "audio": {
+                        "file_id": "audio-file-id",
+                        "file_unique_id": "aid",
+                        "duration": 1,
+                    },
+                }
+            case "sendMessage":
+                raise AssertionError("unexpected text fallback")
+            case _:
+                raise AssertionError(url)
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    monkeypatch.setattr(HTTPXRequest, "do_request", request)
+
+    def command_update(app, uid: int, text: str):
+        return Update.de_json(
+            {
+                "update_id": uid,
+                "message": {
+                    "message_id": uid,
+                    "date": 1,
+                    "chat": {"id": 12, "type": "private"},
+                    "from": {
+                        "id": 12,
+                        "is_bot": False,
+                        "first_name": "User",
+                    },
+                    "text": text,
+                    "entities": [
+                        {
+                            "type": "bot_command",
+                            "offset": 0,
+                            "length": len("/random"),
+                        }
+                    ],
+                },
+            },
+            app.bot,
+        )
+
+    async def scenario():
+        async with build_application(config) as app:
+            assert app.post_init and app.post_shutdown
+            await app.post_init(app)
+            await app.process_update(command_update(app, 1, "/random 本地语音"))
+            await app.process_update(command_update(app, 2, "/random 远程音乐"))
+            await app.post_shutdown(app)
+
+    asyncio.run(scenario())
+    assert uploads == [b"voice-data"]
+    assert len(sent_voices) == 1
+    assert sent_voices[0]["voice"] == "voice-file-id"
+    assert sent_voices[0]["caption"] == "本地语音\n\n<i>Weather · 00:00:05</i>"
+    assert sent_voices[0]["parse_mode"] == "HTML"
+    assert len(sent_audios) == 1
+    assert sent_audios[0]["audio"] == "https://cdn.example.org/song.mp3"
+    assert sent_audios[0]["caption"] == "远程音乐\n\n<i>Weather</i>"
+    assert sent_audios[0]["parse_mode"] == "HTML"
+    assert sent_audios[0]["title"] == "远程音乐"
+    assert sent_audios[0]["performer"] == "Weather"
+
+
 def test_telegram_voice_round_trip(tmp_path: Path, monkeypatch):
     """Exercise voice upload (sendVoice) and inline voice results."""
     path = tmp_path / "config.toml"
@@ -257,6 +586,8 @@ def test_telegram_voice_round_trip(tmp_path: Path, monkeypatch):
                 }
             case "answerInlineQuery":
                 answers.append(request_data.parameters)
+                result = True
+            case "setMyCommands":
                 result = True
             case _:
                 raise AssertionError(url)
@@ -346,7 +677,7 @@ def test_run_bots_starts_and_stops_all_applications(monkeypatch):
             self.running = False
 
         async def start_polling(self, **kwargs):
-            assert kwargs["allowed_updates"] == [Update.INLINE_QUERY]
+            assert kwargs["allowed_updates"] == [Update.INLINE_QUERY, Update.MESSAGE]
             assert kwargs["drop_pending_updates"] is True
             events.append(f"{self.name}:poll")
             self.running = True
@@ -472,6 +803,8 @@ def test_lazy_upload_skips_startup_and_deduplicates_concurrent_queries(
                 }
             case "answerInlineQuery":
                 answers.append(request_data.parameters)
+                result = True
+            case "setMyCommands":
                 result = True
             case _:
                 raise AssertionError(url)
@@ -602,6 +935,8 @@ def test_lazy_upload_flood_wait_degradation_policy_a(tmp_path: Path, monkeypatch
                 ).encode()
             case "answerInlineQuery":
                 answers.append(request_data.parameters)
+                return 200, json.dumps({"ok": True, "result": True}).encode()
+            case "setMyCommands":
                 return 200, json.dumps({"ok": True, "result": True}).encode()
             case _:
                 raise AssertionError(url)
@@ -740,6 +1075,8 @@ def test_sqlite_catalog_lazy_upload_round_trip(tmp_path: Path, monkeypatch):
                 }
             case "answerInlineQuery":
                 answers.append(request_data.parameters)
+                result = True
+            case "setMyCommands":
                 result = True
             case _:
                 raise AssertionError(url)

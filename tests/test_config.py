@@ -160,6 +160,31 @@ def test_invalid_config(tmp_path: Path, data: dict, message: str):
     assert "secret" not in str(error.value)
 
 
+def test_admin_ids_config_and_multi_bot_override(tmp_path: Path):
+    catalog_path = tmp_path / "catalog.json"
+    catalog_path.write_text(
+        json.dumps({"quotes": ["hi"], "admin_ids": [100, 200, 100]}),
+        encoding="utf-8",
+    )
+    catalog = load_catalog(config_path=catalog_path)
+    assert catalog.admin_ids == (100, 200)
+
+    service = tmp_path / "bots.toml"
+    service.write_text(
+        '[bots.alpha]\ncatalog = "catalog.json"\ntoken = "secret"\nadmin_ids = [300]\n',
+        encoding="utf-8",
+    )
+    (bot,) = load_bot_configs(config_path=service)
+    assert bot.catalog.admin_ids == (300,)
+
+    service.write_text(
+        '[bots.alpha]\ncatalog = "catalog.json"\ntoken = "secret"\n',
+        encoding="utf-8",
+    )
+    (bot,) = load_bot_configs(config_path=service)
+    assert bot.catalog.admin_ids == (100, 200)
+
+
 def test_single_bot_token_env(tmp_path: Path, monkeypatch):
     path = tmp_path / "config.toml"
     path.write_text('quotes = ["hello"]', encoding="utf-8")
