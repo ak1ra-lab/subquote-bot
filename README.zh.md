@@ -6,29 +6,37 @@
 [![PyPI - Version](https://img.shields.io/pypi/v/subquote-bot)](https://pypi.org/project/subquote-bot/)
 [![Docs](https://img.shields.io/badge/docs-online-0a7ea4)](https://github.com/ak1ra-lab/subquote-bot/tree/main/docs/)
 
-支持字幕、文本与音频切片的 Telegram inline 语录机器人。
+在 Telegram 任意聊天的输入框里输入 `@你的机器人用户名` 再打一个空格，即可随机抽取一组语录；继续输入关键词可筛选，点选一条即可发送文字或音频。
 
-## 安装
+- 支持 UTF-8 文本文件以及 TOML / YAML / JSON 语录配置。
+- 搜索支持 Unicode 大小写折叠与 NFC 规范化，多关键词须全部匹配并分页显示。
+- 支持公开 MP3 链接，以及本地 MP3 上传并缓存 Telegram `file_id`。
+- 支持 `--check` 离线校验，可本地运行或通过 Docker Compose 部署。
+
+## 快速开始
+
+需要 Python 3.11 或更高版本和 [uv](https://docs.astral.sh/uv/)。在 [@BotFather](https://t.me/BotFather) 通过 `/newbot` 创建机器人并发送 [`/setinline`](https://core.telegram.org/bots/inline) 开启 inline 模式，然后设置 `BOT_TOKEN` 并运行：
 
 ```bash
-uv sync --group dev
+uv sync --locked
+cat > config.toml <<'EOF'
+quotes = [
+    "窗外又下雨了。",
+    "再等一站，就到海边了。",
+]
+EOF
+export BOT_TOKEN='换成你的 token'
+uv run subquote-bot --config config.toml
 ```
 
-## 用法
+离线检查配置无需凭据：
 
 ```bash
-uv run subquote-bot --version
-```
-
-## 开发
-
-```bash
-just lint
-just typecheck
-just test
-just docs-build
+uv run subquote-bot --config config.toml --check
 ```
 
 ## 文档
 
-在线文档位于 <https://github.com/ak1ra-lab/subquote-bot/tree/main/docs/>，本地文档配置保存在 `mkdocs.yaml`。
+完整说明见 [docs/](docs/)，提供中英文版本：
+
+- [入门指南](docs/getting-started.zh.md) / [English](docs/getting-started.md)

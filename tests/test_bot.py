@@ -1,0 +1,170 @@
+import asyncio
+import json
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from telegram import Update
+from telegram.error import BadRequest, NetworkError
+from telegram.request import HTTPXRequest
+
+from subquote_bot.bot import Catalog, build_application, handle_error
+from subquote_bot.config import load_config
+
+
+@pytest.fixture
+def catalog(tmp_path: Path) -> Catalog:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        'page_size = 2\nquotes = ["月亮 A", "A", "月 B a", "月 a", "月"]',
+        encoding="utf-8",
+    )
+    return Catalog(load_config(config_path=path), {})
+
+
+def test_random_page(catalog: Catalog):
+    results, offset = catalog.search("  \t")
+    assert len({item.id for item in results}) == 2
+    assert offset == ""
+
+
+def test_search_pagination(catalog: Catalog):
+    results, offset = catalog.search("a   月")
+    assert [item.id for item in results] == ["0", "2"]
+    assert offset == "2"
+    last, offset = catalog.search("A 月", offset)
+    assert [item.id for item in last] == ["3"]
+    assert offset == ""
+    assert catalog.search("太阳") == ([], "")
+    assert catalog.search("月", "2")[1] == ""
+
+
+def test_telegram_round_trip(tmp_path: Path, monkeypatch):
+    """Exercise real SDK dispatch and serialization with an offline Bot API."""
+    path = tmp_path / "config.toml"
+    clip = tmp_path / "rain.mp3"
+    clip.write_bytes(b"first")
+    path.write_text(
+        f"""
+        token = "123:test"
+        upload_chat_id = 42
+        url_prefix = "https://example.org/clips"
+        quotes = [
+            "雨 <text> & *",
+            {{text = "雨声", audio = "a b.mp3"}},
+            {{audio = "https://cdn.example.org/雨天.mp3"}},
+            {{text = "下雨", audio = "{clip}"}},
+        ]
+    """,
+        encoding="utf-8",
+    )
+    config = load_config(config_path=path)
+    uploads = []
+    answers = []
+
+    async def request(self, url, request_data, **kwargs):
+        match url.split("/")[-1]:
+            case "getMe":
+                result = {
+                    "id": 123,
+                    "first_name": "Bot",
+                    "username": "test_bot",
+                    "is_bot": True,
+                    "supports_inline_queries": True,
+                }
+            case "sendAudio":
+                assert request_data.parameters["chat_id"] == 42
+                uploads.append(request_data.multipart_data["audio"][1])
+                result = {
+                    "message_id": 1,
+                    "date": 1,
+                    "chat": {"id": 42, "type": "private"},
+                    "audio": {
+                        "file_id": "cached",
+                        "file_unique_id": "id",
+                        "duration": 1,
+                    },
+                }
+            case "answerInlineQuery":
+                answers.append(request_data.parameters)
+                result = True
+            case _:
+                raise AssertionError(url)
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    monkeypatch.setattr(HTTPXRequest, "do_request", request)
+
+    async def dispatch():
+        async with build_application(config) as app:
+            assert app.post_init
+            await app.post_init(app)
+            update = Update.de_json(
+                {
+                    "update_id": 1,
+                    "inline_query": {
+                        "id": "query",
+                        "from": {"id": 12, "first_name": "User", "is_bot": False},
+                        "query": "雨",
+                        "offset": "",
+                    },
+                },
+                app.bot,
+            )
+            await app.process_update(update)
+
+    asyncio.run(dispatch())
+    assert uploads == [b"first"]
+    answer = answers[0]
+    assert answer["inline_query_id"] == "query"
+    assert answer["cache_time"] == 0
+    assert answer["next_offset"] == ""
+    text, relative, absolute, local = answer["results"]
+    assert text["input_message_content"]["message_text"] == "雨 <text> & *"
+    assert relative["audio_url"] == "https://example.org/clips/a%20b.mp3"
+    assert absolute["audio_url"] == "https://cdn.example.org/%E9%9B%A8%E5%A4%A9.mp3"
+    assert absolute["caption"] == "雨天"
+    assert local["audio_file_id"] == "cached"
+    assert local["caption"] == "下雨"
+    assert "audio_url" not in local
+
+    asyncio.run(dispatch())
+    assert uploads == [b"first"]
+    clip.write_bytes(b"replacement")
+    asyncio.run(dispatch())
+    assert uploads == [b"first", b"replacement"]
+
+
+def test_expired_inline_query_and_network_error_handling(
+    catalog: Catalog, caplog: pytest.LogCaptureFixture
+):
+    async def expired_answer(*args, **kwargs):
+        raise BadRequest(
+            "Query is too old and response timeout expired or query id is invalid"
+        )
+
+    async def other_bad_request(*args, **kwargs):
+        raise BadRequest("AUDIO_FILE_ID_INVALID")
+
+    expired_update = SimpleNamespace(
+        inline_query=SimpleNamespace(query="月", offset="", answer=expired_answer)
+    )
+    asyncio.run(catalog.answer(expired_update, SimpleNamespace()))  # type: ignore[arg-type]
+
+    bad_update = SimpleNamespace(
+        inline_query=SimpleNamespace(query="月", offset="", answer=other_bad_request)
+    )
+    with pytest.raises(BadRequest, match="AUDIO_FILE_ID_INVALID"):
+        asyncio.run(catalog.answer(bad_update, SimpleNamespace()))  # type: ignore[arg-type]
+
+    with caplog.at_level(logging.WARNING, logger="subquote_bot.bot"):
+        asyncio.run(
+            handle_error(
+                None,
+                SimpleNamespace(error=NetworkError("Server disconnected")),  # type: ignore[arg-type]
+            )
+        )
+    assert any(
+        record.levelno == logging.WARNING and "Server disconnected" in record.message
+        for record in caplog.records
+    )

@@ -6,29 +6,37 @@ English | [简体中文](README.zh.md)
 [![PyPI - Version](https://img.shields.io/pypi/v/subquote-bot)](https://pypi.org/project/subquote-bot/)
 [![Docs](https://img.shields.io/badge/docs-online-0a7ea4)](https://github.com/ak1ra-lab/subquote-bot/tree/main/docs/)
 
-Telegram inline bot for subtitle, text, and audio quotes
+Type `@your_bot` and a space in any Telegram chat to sample a random set of quotes. Add keywords to filter, then pick a result to send text or audio.
 
-## Installation
+- Load UTF-8 text files or TOML, YAML, and JSON quote catalogs.
+- Search Unicode text with case folding and NFC normalization; multi-term queries require all terms and paginate results.
+- Send remote MP3 audio URLs or local MP3 files cached by Telegram `file_id`.
+- Validate catalogs offline with `--check` and run locally or with Docker Compose.
+
+## Quick start
+
+Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/). Create a bot with `/newbot` in [@BotFather](https://t.me/BotFather), enable inline mode with [`/setinline`](https://core.telegram.org/bots/inline), set `BOT_TOKEN`, and run:
 
 ```bash
-uv sync --group dev
+uv sync --locked
+cat > config.toml <<'EOF'
+quotes = [
+    "It is raining outside again.",
+    "One more stop and we reach the sea.",
+]
+EOF
+export BOT_TOKEN='replace-me'
+uv run subquote-bot --config config.toml
 ```
 
-## Usage
+Validate a catalog offline without credentials:
 
 ```bash
-uv run subquote-bot --version
-```
-
-## Development
-
-```bash
-just lint
-just typecheck
-just test
-just docs-build
+uv run subquote-bot --config config.toml --check
 ```
 
 ## Documentation
 
-The published documentation site lives at <https://github.com/ak1ra-lab/subquote-bot/tree/main/docs/>, and local docs configuration is stored in `mkdocs.yaml`.
+Full documentation is available in [docs/](docs/) in English and Simplified Chinese:
+
+- [Getting started](docs/getting-started.md) / [简体中文](docs/getting-started.zh.md)

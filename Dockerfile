@@ -2,9 +2,10 @@ FROM docker.io/library/python:3.11-slim
 
 WORKDIR /app
 
-COPY pyproject.toml README.md ./
+COPY --from=ghcr.io/astral-sh/uv:0.13.15 /uv /usr/local/bin/uv
+COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
+RUN uv sync --frozen --no-dev --no-editable --no-cache
 
-RUN python3 -m pip install --break-system-packages --no-cache-dir .
-
-CMD ["python3", "-m", "subquote_bot"]
+ENTRYPOINT ["/app/.venv/bin/python", "-m", "subquote_bot"]
+CMD ["--config", "/config/config.toml"]

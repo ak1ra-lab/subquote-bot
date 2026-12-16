@@ -1,7 +1,7 @@
 services:
   app:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    # For a long-running service, add dependent services below
-    # (database, cache, message queue, etc.).
+    build: .
+    environment:
+      - BOT_TOKEN
+    volumes:
+      - ./config:/config

@@ -5,6 +5,9 @@ description = "Telegram inline bot for subtitle, text, and audio quotes"
 authors = [{ name = "ak1ra", email = "git@ak1ra.xyz" }]
 dependencies = [
     "argcomplete>=3.9.1",
+    "pydantic>=2.10,<3",
+    "python-telegram-bot>=22,<23",
+    "pyyaml>=6,<7",
 ]
 requires-python = ">=3.11"
 classifiers = [

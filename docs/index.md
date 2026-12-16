@@ -1,17 +1,11 @@
 # subquote-bot
 
-Telegram inline bot for subtitle, text, and audio quotes
+Type your bot's username and a space in any Telegram chat to draw a random set
+of quotes. Add keywords to search, then select a result to send text or an MP3.
 
-## Highlights
+- Load UTF-8 text or a TOML, YAML or JSON catalog.
+- Search Unicode text with case folding and NFC normalization. All search terms
+  must match. Each page holds 10 results by default.
+- Use local MP3s or public MP3 URLs.
 
-- Built with `uv`, `ruff`, `ty`, `pytest`, and `mkdocs-material`.
-- CLI uses `argparse` and `argcomplete` for shell completion.
-- Packaged from `src/subquote_bot`.
-- Published documentation lives at <https://github.com/ak1ra-lab/subquote-bot/tree/main/docs/>.
-
-## Quick start
-
-```bash
-uv sync --group dev
-uv run subquote-bot --version
-```
+[Set up the bot](getting-started.md)
