@@ -1,7 +1,7 @@
 ---
 site_name: "subquote-bot"
 site_description: "Telegram inline bot for subtitle, text, and audio quotes"
-site_url: "https://github.com/ak1ra-lab/subquote-bot/tree/main/docs/"
+site_url: "https://ak1ra-lab.github.io/subquote-bot/"
 site_author: "ak1ra"
 copyright: "Copyright \u0026copy; 2026 ak1ra"
 repo_url: "https://github.com/ak1ra-lab/subquote-bot"

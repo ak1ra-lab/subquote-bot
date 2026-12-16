@@ -29,7 +29,7 @@ license-files = ["LICENSE"]
 [project.urls]
 Homepage = "https://github.com/ak1ra-lab/subquote-bot"
 Repository = "https://github.com/ak1ra-lab/subquote-bot"
-Documentation = "https://github.com/ak1ra-lab/subquote-bot/tree/main/docs/"
+Documentation = "https://ak1ra-lab.github.io/subquote-bot/"
 [project.scripts]
 subquote-bot = "subquote_bot.cli:main"
 

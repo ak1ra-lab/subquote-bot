@@ -4,7 +4,7 @@
 
 [![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/ak1ra-lab/subquote-bot/.github%2Fworkflows%2Fpublish-to-pypi.yaml)](https://github.com/ak1ra-lab/subquote-bot/actions/workflows/publish-to-pypi.yaml)
 [![PyPI - Version](https://img.shields.io/pypi/v/subquote-bot)](https://pypi.org/project/subquote-bot/)
-[![Docs](https://img.shields.io/badge/docs-online-0a7ea4)](https://github.com/ak1ra-lab/subquote-bot/tree/main/docs/)
+[![Docs](https://img.shields.io/badge/docs-online-0a7ea4)](https://ak1ra-lab.github.io/subquote-bot/)
 
 在 Telegram 任意聊天的输入框里输入 `@你的机器人用户名` 再打一个空格，就能随机抽取一组语录。继续输入关键词可以筛选，点选一条即可发送文字、语音条或音频。
 
