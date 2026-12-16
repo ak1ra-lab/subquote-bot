@@ -16,6 +16,7 @@ from telegram.error import InvalidToken, TelegramError
 from subquote_bot import __version__
 from subquote_bot.bot import build_application
 from subquote_bot.config import load_config
+from subquote_bot.preprocess import preprocess
 
 
 class BotLogFormatter(logging.Formatter):
@@ -29,6 +30,23 @@ class BotLogFormatter(logging.Formatter):
         if record.exc_info and isinstance(record.exc_info[1], InvalidToken):
             return "Telegram rejected the bot token"
         return super().format(record).replace(self.token, "***")
+
+
+def _add_style_filter_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--include-style",
+        action="extend",
+        nargs="+",
+        metavar="PATTERN",
+        help="Only keep ASS cues matching style PATTERN (case-insensitive glob)",
+    )
+    parser.add_argument(
+        "--exclude-style",
+        action="extend",
+        nargs="+",
+        metavar="PATTERN",
+        help="Skip ASS cues matching style PATTERN (case-insensitive glob)",
+    )
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -58,21 +76,17 @@ def create_parser() -> argparse.ArgumentParser:
         "--subtitle-encoding",
         help="Override subtitle encoding (default: auto-detect)",
     )
+    _add_style_filter_options(run)
     run.add_argument(
-        "--include-style",
-        action="extend",
-        nargs="+",
-        metavar="PATTERN",
-        help="Only keep ASS cues matching style PATTERN (case-insensitive glob)",
+        "--audio-mode",
+        choices=("voice", "audio"),
+        help="Override delivery mode: voice (.ogg) or audio (.mp3)",
     )
     run.add_argument(
-        "--exclude-style",
-        action="extend",
-        nargs="+",
-        metavar="PATTERN",
-        help="Skip ASS cues matching style PATTERN (case-insensitive glob)",
+        "--upload-chat-id",
+        default=os.getenv("UPLOAD_CHAT_ID"),
+        help="Override UPLOAD_CHAT_ID and the configured upload chat for local clips",
     )
-    run.add_argument("--upload-chat-id", help="Override the upload chat for local MP3s")
     run.add_argument(
         "--token",
         default=os.getenv("BOT_TOKEN"),
@@ -82,6 +96,46 @@ def create_parser() -> argparse.ArgumentParser:
         "--check", action="store_true", help="Validate inputs offline without a token"
     )
 
+    prepare = commands.add_parser(
+        "preprocess", help="Extract voice/audio clips and write config.json"
+    )
+    prepare.add_argument(
+        "--subtitles",
+        nargs="+",
+        type=Path,
+        required=True,
+        help="One or more SRT, ASS or LRC files",
+    )
+    prepare.add_argument(
+        "--subtitle-encoding",
+        help="Override subtitle encoding (default: auto-detect)",
+    )
+    _add_style_filter_options(prepare)
+    prepare.add_argument(
+        "--media",
+        nargs="+",
+        type=Path,
+        help="Local media files or directory (default: auto-match beside subtitles)",
+    )
+    prepare.add_argument(
+        "--audio-track", type=int, default=0, help="Audio track index, starting at 0"
+    )
+    prepare.add_argument(
+        "--audio-mode",
+        choices=("voice", "audio"),
+        default="voice",
+        help="Output format: voice (.ogg Opus) or audio (.mp3) (default: voice)",
+    )
+    prepare.add_argument(
+        "--output", type=Path, required=True, help="New or empty output directory"
+    )
+    target = prepare.add_mutually_exclusive_group()
+    target.add_argument(
+        "--upload-chat-id", help="Save the Telegram upload chat ID in config.json"
+    )
+    target.add_argument(
+        "--url-prefix", help="Public URL of the generated clips directory"
+    )
     return parser
 
 
@@ -93,6 +147,7 @@ def run(args: argparse.Namespace) -> None:
         subtitle_encoding=args.subtitle_encoding,
         include_styles=args.include_style,
         exclude_styles=args.exclude_style,
+        audio_mode=args.audio_mode,
         upload_chat_id=args.upload_chat_id,
         token=args.token,
     )
@@ -117,6 +172,31 @@ def run(args: argparse.Namespace) -> None:
         raise ValueError(f"Telegram request failed: {message}") from exc
 
 
+def run_preprocess(args: argparse.Namespace) -> None:
+    logging.basicConfig(format="%(levelname)s %(message)s")
+    path = preprocess(
+        subtitles=args.subtitles,
+        media=args.media,
+        output=args.output,
+        audio_track=args.audio_track,
+        subtitle_encoding=args.subtitle_encoding,
+        include_styles=args.include_style,
+        exclude_styles=args.exclude_style,
+        audio_mode=args.audio_mode,
+        upload_chat_id=args.upload_chat_id,
+        url_prefix=args.url_prefix,
+    )
+    print(f"Wrote {path}")
+    if (
+        (path.parent / "clips").is_dir()
+        and not args.upload_chat_id
+        and not args.url_prefix
+    ):
+        print(
+            "Provide --upload-chat-id or UPLOAD_CHAT_ID when starting the bot with local clips."
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = create_parser()
     argcomplete.autocomplete(parser)
@@ -129,6 +209,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         arguments.insert(0, "run")
     args = parser.parse_args(arguments)
     try:
-        run(args)
+        if args.command == "preprocess":
+            run_preprocess(args)
+        else:
+            run(args)
     except (OSError, ValueError, sqlite3.Error) as exc:
         parser.error(str(exc))

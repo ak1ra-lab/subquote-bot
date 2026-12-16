@@ -1,11 +1,22 @@
 # subquote-bot
 
 Type your bot's username and a space in any Telegram chat to draw a random set
-of quotes. Add keywords to search, then select a result to send text or an MP3.
+of quotes. Add keywords to search, then select a result to send text, a voice
+message, or an audio track.
 
-- Load UTF-8 text or a TOML, YAML or JSON catalog.
+- Load UTF-8 text, SRT, ASS or LRC subtitles/lyrics (with automatic encoding
+  detection), or a TOML, YAML or JSON catalog.
 - Search Unicode text with case folding and NFC normalization. All search terms
   must match. Each page holds 10 results by default.
-- Use local MP3s or public MP3 URLs.
+- Extract Opus voice clips (`.ogg`, default) or MP3 audio clips (`.mp3`) from
+  local media with FFmpeg, or use public media URLs.
 
-[Set up the bot](getting-started.md)
+## Documentation
+
+- [Getting started](getting-started.md) - install, create a bot, and run it
+  locally or with Docker Compose.
+- [Configuration](configuration.md) - catalogs, subtitles and lyrics, search,
+  voice and audio quotes.
+- [Preprocessing](preprocessing.md) - extract clips from subtitles with FFmpeg
+  and prepare uploadable bundles.
+- [Development](development.md) - tests, lint, type checks and builds.

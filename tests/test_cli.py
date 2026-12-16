@@ -65,3 +65,42 @@ def test_startup_error_hides_token(
     assert expected in stderr
     assert token not in stderr
     response.assert_awaited_once()
+
+
+def test_upload_chat_id_env_precedence(tmp_path, monkeypatch):
+    from subquote_bot.cli import create_parser
+    from subquote_bot.config import load_config
+
+    config_file = tmp_path / "config.json"
+    config_file.write_text(
+        json.dumps({"upload_chat_id": "@from_config", "quotes": ["hi"]}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("UPLOAD_CHAT_ID", " -100999 ")
+    args = create_parser().parse_args(["run", "--config", str(config_file)])
+    assert (
+        load_config(
+            config_path=args.config, upload_chat_id=args.upload_chat_id
+        ).upload_chat_id
+        == "-100999"
+    )
+
+    args_cli = create_parser().parse_args(
+        ["run", "--config", str(config_file), "--upload-chat-id", "@from_cli"]
+    )
+    assert (
+        load_config(
+            config_path=args_cli.config, upload_chat_id=args_cli.upload_chat_id
+        ).upload_chat_id
+        == "@from_cli"
+    )
+
+    monkeypatch.setenv("UPLOAD_CHAT_ID", "   ")
+    args_blank = create_parser().parse_args(["run", "--config", str(config_file)])
+    assert (
+        load_config(
+            config_path=args_blank.config, upload_chat_id=args_blank.upload_chat_id
+        ).upload_chat_id
+        == "@from_config"
+    )

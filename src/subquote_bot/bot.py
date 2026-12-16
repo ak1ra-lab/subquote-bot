@@ -11,6 +11,8 @@ from telegram import (
     InlineQueryResultArticle,
     InlineQueryResultAudio,
     InlineQueryResultCachedAudio,
+    InlineQueryResultCachedVoice,
+    InlineQueryResultVoice,
     InputTextMessageContent,
     Update,
 )
@@ -27,13 +29,27 @@ def make_result(
     quote: Quote, result_id: str, file_ids: dict[Quote, str]
 ) -> InlineQueryResult:
     if isinstance(quote.audio, Path):
-        return InlineQueryResultCachedAudio(
-            id=result_id, audio_file_id=file_ids[quote], caption=quote.text
+        if quote.audio_mode == "audio":
+            return InlineQueryResultCachedAudio(
+                id=result_id, audio_file_id=file_ids[quote], caption=quote.text
+            )
+        return InlineQueryResultCachedVoice(
+            id=result_id,
+            voice_file_id=file_ids[quote],
+            title=quote.text[:64],
+            caption=quote.text,
         )
     if quote.audio:
-        return InlineQueryResultAudio(
+        if quote.audio_mode == "audio":
+            return InlineQueryResultAudio(
+                id=result_id,
+                audio_url=quote.audio,
+                title=quote.text[:64],
+                caption=quote.text,
+            )
+        return InlineQueryResultVoice(
             id=result_id,
-            audio_url=quote.audio,
+            voice_url=quote.audio,
             title=quote.text[:64],
             caption=quote.text,
         )
@@ -108,7 +124,7 @@ def build_application(config: Config) -> Application:
         isinstance(q.audio, Path) for q in config.quotes
     ):
         raise ValueError(
-            "Local audio requires --upload-chat-id or the upload_chat_id setting"
+            "Local audio requires --upload-chat-id, UPLOAD_CHAT_ID or the upload_chat_id setting"
         )
 
     async def initialize(app: Application) -> None:

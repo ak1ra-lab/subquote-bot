@@ -135,6 +135,98 @@ def test_telegram_round_trip(tmp_path: Path, monkeypatch):
     assert uploads == [b"first", b"replacement"]
 
 
+def test_telegram_voice_round_trip(tmp_path: Path, monkeypatch):
+    """Exercise voice upload (sendVoice) and inline voice results."""
+    path = tmp_path / "config.toml"
+    clip = tmp_path / "rain.ogg"
+    clip.write_bytes(b"voice-first")
+    path.write_text(
+        f"""
+        token = "123:test"
+        upload_chat_id = 42
+        url_prefix = "https://example.org/clips"
+        audio_mode = "voice"
+        quotes = [
+            {{text = "雨声", audio = "a b.ogg"}},
+            {{text = "下雨", audio = "{clip}"}},
+        ]
+    """,
+        encoding="utf-8",
+    )
+    config = load_config(config_path=path)
+    uploads = []
+    answers = []
+
+    async def request(self, url, request_data, **kwargs):
+        match url.split("/")[-1]:
+            case "getMe":
+                result = {
+                    "id": 123,
+                    "first_name": "Bot",
+                    "username": "test_bot",
+                    "is_bot": True,
+                    "supports_inline_queries": True,
+                }
+            case "sendVoice":
+                assert request_data.parameters["chat_id"] == 42
+                uploads.append(request_data.multipart_data["voice"][1])
+                result = {
+                    "message_id": 1,
+                    "date": 1,
+                    "chat": {"id": 42, "type": "private"},
+                    "voice": {
+                        "file_id": "voice-cached",
+                        "file_unique_id": "vid",
+                        "duration": 1,
+                    },
+                }
+            case "answerInlineQuery":
+                answers.append(request_data.parameters)
+                result = True
+            case _:
+                raise AssertionError(url)
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    monkeypatch.setattr(HTTPXRequest, "do_request", request)
+
+    async def dispatch():
+        async with build_application(config) as app:
+            assert app.post_init
+            await app.post_init(app)
+            update = Update.de_json(
+                {
+                    "update_id": 1,
+                    "inline_query": {
+                        "id": "query",
+                        "from": {"id": 12, "first_name": "User", "is_bot": False},
+                        "query": "雨",
+                        "offset": "",
+                    },
+                },
+                app.bot,
+            )
+            await app.process_update(update)
+
+    asyncio.run(dispatch())
+    assert uploads == [b"voice-first"]
+    relative, local = answers[0]["results"]
+    assert relative["type"] == "voice"
+    assert relative["voice_url"] == "https://example.org/clips/a%20b.ogg"
+    assert relative["title"] == "雨声"
+    assert relative["caption"] == "雨声"
+    assert local["type"] == "voice"
+    assert local["voice_file_id"] == "voice-cached"
+    assert local["title"] == "下雨"
+    assert local["caption"] == "下雨"
+    assert "voice_url" not in local
+
+    asyncio.run(dispatch())
+    assert uploads == [b"voice-first"]
+    clip.write_bytes(b"voice-replacement")
+    asyncio.run(dispatch())
+    assert uploads == [b"voice-first", b"voice-replacement"]
+
+
 def test_expired_inline_query_and_network_error_handling(
     catalog: Catalog, caplog: pytest.LogCaptureFixture
 ):
@@ -144,7 +236,7 @@ def test_expired_inline_query_and_network_error_handling(
         )
 
     async def other_bad_request(*args, **kwargs):
-        raise BadRequest("AUDIO_FILE_ID_INVALID")
+        raise BadRequest("VOICE_FILE_ID_INVALID")
 
     expired_update = SimpleNamespace(
         inline_query=SimpleNamespace(query="月", offset="", answer=expired_answer)
@@ -154,7 +246,7 @@ def test_expired_inline_query_and_network_error_handling(
     bad_update = SimpleNamespace(
         inline_query=SimpleNamespace(query="月", offset="", answer=other_bad_request)
     )
-    with pytest.raises(BadRequest, match="AUDIO_FILE_ID_INVALID"):
+    with pytest.raises(BadRequest, match="VOICE_FILE_ID_INVALID"):
         asyncio.run(catalog.answer(bad_update, SimpleNamespace()))  # type: ignore[arg-type]
 
     with caplog.at_level(logging.WARNING, logger="subquote_bot.bot"):

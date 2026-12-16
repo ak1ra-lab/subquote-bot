@@ -6,12 +6,11 @@
 [![PyPI - Version](https://img.shields.io/pypi/v/subquote-bot)](https://pypi.org/project/subquote-bot/)
 [![Docs](https://img.shields.io/badge/docs-online-0a7ea4)](https://github.com/ak1ra-lab/subquote-bot/tree/main/docs/)
 
-在 Telegram 任意聊天的输入框里输入 `@你的机器人用户名` 再打一个空格，即可随机抽取一组语录；继续输入关键词可筛选，点选一条即可发送文字或音频。
+在 Telegram 任意聊天的输入框里输入 `@你的机器人用户名` 再打一个空格，就能随机抽取一组语录。继续输入关键词可以筛选，点选一条即可发送文字、语音条或音频。
 
-- 支持 UTF-8 文本、SRT / ASS / LRC 字幕与歌词（默认自动检测编码并支持 ASS 样式过滤），以及 TOML / YAML / JSON 语录配置。
-- 搜索支持 Unicode 大小写折叠与 NFC 规范化，多关键词须全部匹配并分页显示。
-- 支持公开 MP3 链接，以及本地 MP3 上传并缓存 Telegram `file_id`。
-- 支持 `--check` 离线校验，可本地运行或通过 Docker Compose 部署。
+- 支持 UTF-8 文本、SRT / ASS / LRC 字幕与歌词（默认自动检测编码并支持 ASS 样式过滤），以及 TOML / YAML / JSON 配置。
+- 搜索支持 Unicode 大小写折叠和 NFC 规范化，多关键词须全部匹配并分页显示。
+- 可按字幕时间轴用 FFmpeg 从本地媒体切出 Opus 语音条（`.ogg`，默认）或 MP3 音频（`.mp3`），也可使用公开链接。
 
 ## 快速开始
 
@@ -39,4 +38,7 @@ uv run subquote-bot --config config.toml --check
 
 完整说明见 [docs/](docs/)，提供中英文版本：
 
-- [入门指南](docs/getting-started.zh.md) / [English](docs/getting-started.md)
+- [入门指南](docs/getting-started.zh.md) / [English](docs/getting-started.md)：安装、运行与 Docker Compose
+- [配置](docs/configuration.zh.md) / [English](docs/configuration.md)：语录目录、字幕歌词、搜索、语音与音频
+- [预处理](docs/preprocessing.zh.md) / [English](docs/preprocessing.md)：使用 FFmpeg 切片并匹配媒体
+- [开发](docs/development.zh.md) / [English](docs/development.md)：测试、检查与构建

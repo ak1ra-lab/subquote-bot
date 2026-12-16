@@ -6,12 +6,11 @@ English | [简体中文](README.zh.md)
 [![PyPI - Version](https://img.shields.io/pypi/v/subquote-bot)](https://pypi.org/project/subquote-bot/)
 [![Docs](https://img.shields.io/badge/docs-online-0a7ea4)](https://github.com/ak1ra-lab/subquote-bot/tree/main/docs/)
 
-Type `@your_bot` and a space in any Telegram chat to sample a random set of quotes. Add keywords to filter, then pick a result to send text or audio.
+Type `@your_bot` and a space in any Telegram chat to sample a random set of quotes. Add keywords to filter, then pick a result to send text, a voice message, or an audio track.
 
-- Load UTF-8 text files, SRT/ASS/LRC subtitles and lyrics (with automatic encoding detection and ASS style filtering), or TOML, YAML, and JSON quote catalogs.
+- Load UTF-8 text files, SRT / ASS / LRC subtitles and lyrics (with automatic encoding detection and ASS style filters), or TOML / YAML / JSON catalogs.
 - Search Unicode text with case folding and NFC normalization; multi-term queries require all terms and paginate results.
-- Send remote MP3 audio URLs or local MP3 files cached by Telegram `file_id`.
-- Validate catalogs offline with `--check` and run locally or with Docker Compose.
+- Slice Opus voice clips (`.ogg`, default) or MP3 audio clips (`.mp3`) from local media with FFmpeg using subtitle timestamps, or serve clips from public URLs.
 
 ## Quick start
 
@@ -39,4 +38,7 @@ uv run subquote-bot --config config.toml --check
 
 Full documentation is available in [docs/](docs/) in English and Simplified Chinese:
 
-- [Getting started](docs/getting-started.md) / [简体中文](docs/getting-started.zh.md)
+- [Getting started](docs/getting-started.md) / [简体中文](docs/getting-started.zh.md): installation, running, and Docker Compose
+- [Configuration](docs/configuration.md) / [简体中文](docs/configuration.zh.md): catalogs, subtitles and lyrics, search, voice and audio
+- [Preprocessing](docs/preprocessing.md) / [简体中文](docs/preprocessing.zh.md): slicing clips with FFmpeg and matching media
+- [Development](docs/development.md) / [简体中文](docs/development.zh.md): tests, lint, type checks, and builds
