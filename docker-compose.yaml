@@ -3,5 +3,6 @@ services:
     build: .
     environment:
       - BOT_TOKEN
+      - UPLOAD_CHAT_ID
     volumes:
       - ./config:/config
