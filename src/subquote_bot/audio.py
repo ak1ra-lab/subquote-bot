@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -16,6 +17,10 @@ from telegram import Bot, InputFile
 from telegram.error import RetryAfter, TelegramError
 
 from subquote_bot.config import AudioMode, CatalogConfig, Quote
+
+# Opt into python-telegram-bot's timedelta retry_after API to avoid deprecation
+# warnings on 429 RetryAfter responses.
+os.environ.setdefault("PTB_TIMEDELTA", "1")
 
 logger = logging.getLogger(__name__)
 

@@ -172,21 +172,24 @@ def test_telegram_round_trip(tmp_path: Path, monkeypatch):
 
     async def dispatch():
         async with build_application(config) as app:
-            assert app.post_init
+            assert app.post_init and app.post_shutdown
             await app.post_init(app)
-            update = Update.de_json(
-                {
-                    "update_id": 1,
-                    "inline_query": {
-                        "id": "query",
-                        "from": {"id": 12, "first_name": "User", "is_bot": False},
-                        "query": "雨",
-                        "offset": "",
+            try:
+                update = Update.de_json(
+                    {
+                        "update_id": 1,
+                        "inline_query": {
+                            "id": "query",
+                            "from": {"id": 12, "first_name": "User", "is_bot": False},
+                            "query": "雨",
+                            "offset": "",
+                        },
                     },
-                },
-                app.bot,
-            )
-            await app.process_update(update)
+                    app.bot,
+                )
+                await app.process_update(update)
+            finally:
+                await app.post_shutdown(app)
 
     asyncio.run(dispatch())
     assert uploads == [b"first"]
@@ -597,21 +600,24 @@ def test_telegram_voice_round_trip(tmp_path: Path, monkeypatch):
 
     async def dispatch():
         async with build_application(config) as app:
-            assert app.post_init
+            assert app.post_init and app.post_shutdown
             await app.post_init(app)
-            update = Update.de_json(
-                {
-                    "update_id": 1,
-                    "inline_query": {
-                        "id": "query",
-                        "from": {"id": 12, "first_name": "User", "is_bot": False},
-                        "query": "雨",
-                        "offset": "",
+            try:
+                update = Update.de_json(
+                    {
+                        "update_id": 1,
+                        "inline_query": {
+                            "id": "query",
+                            "from": {"id": 12, "first_name": "User", "is_bot": False},
+                            "query": "雨",
+                            "offset": "",
+                        },
                     },
-                },
-                app.bot,
-            )
-            await app.process_update(update)
+                    app.bot,
+                )
+                await app.process_update(update)
+            finally:
+                await app.post_shutdown(app)
 
     asyncio.run(dispatch())
     assert uploads == [b"voice-first"]
