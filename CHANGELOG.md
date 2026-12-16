@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
+### Added
+
+- Recursive directory scanning for `preprocess --subtitles` and explicit
+  `--media`, declarative TOML/YAML/JSON `--manifest` files with `--prune`, and
+  the `styles` subcommand to inspect ASS dialogue styles before preprocessing.
+- `catalog sources`, `catalog verify` (SQLite/FTS5 integrity, quote counts,
+  orphan quotes, missing clip files, and SHA-256 verification), and
+  `catalog export` (JSON, JSONL/NDJSON, and plain text).
+- Interactive slash commands (`/start`, `/help`, `/stats`, `/works [page]`,
+  `/random [keywords]`, `/id`) with localized English (default) and Chinese
+  (`zh-*`) replies, startup `setMyCommands` registration, and optional
+  `admin_ids` access control for `/stats`.
+- Ansible `catalog` tag for catalog-only syncs and `just deploy` /
+  `just sync-catalog` recipes.
+
+### Fixed
+
+- Opted into `python-telegram-bot` `timedelta` `retry_after` handling
+  (`PTB_TIMEDELTA=1`) to avoid `PTBDeprecationWarning` on Telegram flood-wait
+  responses, and ensured round-trip tests close SQLite upload caches on
+  shutdown.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added
@@ -82,7 +106,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Offline `--check` validation, Docker Compose setup, and bilingual English and
   Simplified Chinese documentation.
 
-[Unreleased]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ak1ra-lab/subquote-bot/releases/tag/v0.1.0
