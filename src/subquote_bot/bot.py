@@ -30,7 +30,7 @@ from telegram.ext import (
 )
 
 from subquote_bot.audio import AudioUploader
-from subquote_bot.config import BotConfig, CatalogConfig, Quote, search_key
+from subquote_bot.config import BotConfig, CatalogConfig, Quote
 from subquote_bot.store import IndexedQuote, QuoteStore, open_quote_store
 
 logger = logging.getLogger(__name__)
@@ -61,7 +61,6 @@ __all__ = [
     "handle_error",
     "make_result",
     "run_bots",
-    "search_key",
 ]
 
 
@@ -177,36 +176,36 @@ class Catalog:
         if self._owns_store:
             self.store.close()
 
+    def _make_result(
+        self,
+        item: IndexedQuote,
+        file_ids: Mapping[Quote, str],
+        *,
+        force_text: bool = False,
+    ) -> InlineQueryResult:
+        return make_result(
+            item.quote,
+            item.id,
+            file_ids,
+            show_source_in_message=self._show_source_in_message,
+            show_source_in_inline=self._show_source_in_inline,
+            force_text=force_text,
+        )
+
     def _build_page_results(
         self, items: Sequence[IndexedQuote], file_ids: Mapping[Quote, str]
     ) -> list[InlineQueryResult]:
-        results: list[InlineQueryResult] = []
-        for item in items:
-            if isinstance(item.quote.audio, Path) and item.quote not in file_ids:
-                continue
-            results.append(
-                make_result(
-                    item.quote,
-                    item.id,
-                    file_ids,
-                    show_source_in_message=self._show_source_in_message,
-                    show_source_in_inline=self._show_source_in_inline,
-                )
-            )
+        results = [
+            self._make_result(item, file_ids)
+            for item in items
+            if not (isinstance(item.quote.audio, Path) and item.quote not in file_ids)
+        ]
         # Policy A fallback: if every item on this page was an uncached local clip
         # that could not be uploaded in time, fall back to text articles instead of
         # returning an empty inline result set.
         if not results and items:
             results = [
-                make_result(
-                    item.quote,
-                    item.id,
-                    file_ids,
-                    show_source_in_message=self._show_source_in_message,
-                    show_source_in_inline=self._show_source_in_inline,
-                    force_text=True,
-                )
-                for item in items
+                self._make_result(item, file_ids, force_text=True) for item in items
             ]
         return results
 
