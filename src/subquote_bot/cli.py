@@ -127,11 +127,15 @@ def run(args: argparse.Namespace) -> None:
         require_tokens=not args.check,
     )
     if args.check:
+        from contextlib import closing
+
+        from subquote_bot.store import open_quote_store
+
         for config in configs:
-            audio_count = sum(q.audio is not None for q in config.catalog.quotes)
-            print(
-                f"{config.name}: Quotes: {len(config.catalog.quotes)}, audio: {audio_count}"
-            )
+            with closing(open_quote_store(config.catalog)) as store:
+                print(
+                    f"{config.name}: Quotes: {store.count()}, audio: {store.audio_count()}"
+                )
         return
 
     tokens = [config.token for config in configs if config.token]

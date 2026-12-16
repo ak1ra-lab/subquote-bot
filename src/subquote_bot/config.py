@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
 from typing import Annotated, Literal
+from unicodedata import normalize
 from urllib.parse import unquote, urlsplit
 
 from pydantic import (
@@ -52,6 +53,7 @@ class Entry(BaseModel):
 class CatalogSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
+    quotes_db: NonEmpty | None = None
     quotes_file: NonEmpty | None = None
     subtitles: list[NonEmpty] = Field(default_factory=list)
     subtitle_encoding: NonEmpty | None = None
@@ -129,6 +131,10 @@ def format_quote_html(
     return f"{escaped_text}\n\n<i>{escape(attribution)}</i>"
 
 
+def search_key(text: str) -> str:
+    return normalize("NFC", text.casefold())
+
+
 @dataclass(frozen=True)
 class Quote:
     text: str
@@ -137,6 +143,7 @@ class Quote:
     work: str | None = None
     episode: str | None = None
     timestamp: str | None = None
+    audio_digest: str | None = field(default=None, compare=False)
 
     @property
     def source_text(self) -> str:
@@ -178,6 +185,10 @@ class CatalogConfig:
     cache_path: Path
     show_source_in_message: bool = False
     show_source_in_inline: bool = True
+    quotes_db: Path | None = None
+    base_dir: Path | None = None
+    url_prefix: str | None = None
+    audio_mode: AudioMode | None = None
 
 
 @dataclass(frozen=True)
@@ -383,9 +394,22 @@ def _build_catalog(
             raise ValueError(f"quotes[{index}] quote exceeds {limit} characters")
         quotes.append(quote)
 
-    if not quotes:
+    quotes_db: Path | None = None
+    db_quote_count = 0
+    if settings.quotes_db is not None:
+        from subquote_bot.store import inspect_catalog_db
+
+        if settings.url_prefix is not None and (
+            settings.url_prefix.query or settings.url_prefix.fragment
+        ):
+            raise ValueError("url_prefix cannot contain a query or fragment")
+        quotes_db = (base / settings.quotes_db).resolve()
+        db_quote_count, _ = inspect_catalog_db(quotes_db)
+
+    if not quotes and db_quote_count == 0:
         raise ValueError(
-            "No quotes found. Provide a nonempty text file, subtitle files or quotes list"
+            "No quotes found. Provide a nonempty catalog database, text file, "
+            "subtitle files or quotes list"
         )
     override = (
         upload_chat_id.strip() if isinstance(upload_chat_id, str) else upload_chat_id
@@ -398,6 +422,12 @@ def _build_catalog(
         cache_path=cache_path,
         show_source_in_message=settings.show_source_in_message,
         show_source_in_inline=settings.show_source_in_inline,
+        quotes_db=quotes_db,
+        base_dir=base.resolve(),
+        url_prefix=str(settings.url_prefix)
+        if settings.url_prefix is not None
+        else None,
+        audio_mode=settings.audio_mode,
     )
 
 
