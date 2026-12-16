@@ -147,6 +147,8 @@ def test_audio_mode_inference_and_validation(tmp_path: Path):
             {"quotes": [{"audio": "../x.mp3"}], "url_prefix": "https://a.com"},
             "url_prefix",
         ),
+        ({"quotes": ["x"], "url_prefix": "https://a.com/clips?token=1"}, "url_prefix"),
+        ({"quotes": ["x"], "url_prefix": "https://a.com/clips#frag"}, "url_prefix"),
         ({"quotes": ["x"], "page_size": 51}, "page_size"),
         ({"quotes": ["x"], "unknown": 42}, "unknown"),
         ({"quotes": ["x"], "token": "secret"}, "token"),

@@ -403,6 +403,10 @@ def _build_catalog(
     cache_path: Path,
     upload_chat_id: int | str | None = None,
 ) -> CatalogConfig:
+    if settings.url_prefix is not None and (
+        settings.url_prefix.query or settings.url_prefix.fragment
+    ):
+        raise ValueError("url_prefix cannot contain a query or fragment")
     quotes_file = base / settings.quotes_file if settings.quotes_file else None
     quotes = _read_text_quotes(quotes_file) if quotes_file else []
     subtitle_paths = [base / name for name in settings.subtitles]
@@ -430,10 +434,6 @@ def _build_catalog(
     if settings.quotes_db is not None:
         from subquote_bot.store import inspect_catalog_db
 
-        if settings.url_prefix is not None and (
-            settings.url_prefix.query or settings.url_prefix.fragment
-        ):
-            raise ValueError("url_prefix cannot contain a query or fragment")
         quotes_db = (base / settings.quotes_db).resolve()
         db_quote_count, _ = inspect_catalog_db(quotes_db)
 
