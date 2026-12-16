@@ -19,6 +19,7 @@ from telegram import (
     InputTextMessageContent,
     Update,
 )
+from telegram.constants import ParseMode
 from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import Application, ContextTypes, InlineQueryHandler
 
@@ -28,38 +29,66 @@ from subquote_bot.config import BotConfig, CatalogConfig, Quote
 logger = logging.getLogger(__name__)
 
 
+def _truncate(text: str, limit: int = 64) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _inline_title(quote: Quote, source: str | None) -> str:
+    if not source:
+        return _truncate(quote.text)
+    suffix = f" · {_truncate(source)}"
+    if len(suffix) >= 64:
+        return _truncate(source)
+    return f"{_truncate(quote.text, 64 - len(suffix))}{suffix}"
+
+
 def make_result(
-    quote: Quote, result_id: str, file_ids: dict[Quote, str]
+    quote: Quote,
+    result_id: str,
+    file_ids: dict[Quote, str],
+    *,
+    show_source_in_message: bool = False,
+    show_source_in_inline: bool = True,
 ) -> InlineQueryResult:
+    text = quote.html_text(include_source=show_source_in_message)
+    source = quote.source_text if show_source_in_inline and quote.source_text else None
     if isinstance(quote.audio, Path):
         if quote.audio_mode == "audio":
             return InlineQueryResultCachedAudio(
-                id=result_id, audio_file_id=file_ids[quote], caption=quote.text
+                id=result_id,
+                audio_file_id=file_ids[quote],
+                caption=text,
+                parse_mode=ParseMode.HTML,
             )
         return InlineQueryResultCachedVoice(
             id=result_id,
             voice_file_id=file_ids[quote],
-            title=quote.text[:64],
-            caption=quote.text,
+            title=_inline_title(quote, source),
+            caption=text,
+            parse_mode=ParseMode.HTML,
         )
     if quote.audio:
         if quote.audio_mode == "audio":
             return InlineQueryResultAudio(
                 id=result_id,
                 audio_url=quote.audio,
-                title=quote.text[:64],
-                caption=quote.text,
+                title=_truncate(quote.text),
+                performer=_truncate(source) if source else None,
+                caption=text,
+                parse_mode=ParseMode.HTML,
             )
         return InlineQueryResultVoice(
             id=result_id,
             voice_url=quote.audio,
-            title=quote.text[:64],
-            caption=quote.text,
+            title=_inline_title(quote, source),
+            caption=text,
+            parse_mode=ParseMode.HTML,
         )
     return InlineQueryResultArticle(
         id=result_id,
-        title=quote.text if len(quote.text) <= 64 else quote.text[:63] + "…",
-        input_message_content=InputTextMessageContent(quote.text),
+        title=_truncate(quote.text),
+        description=_truncate(source) if source else None,
+        input_message_content=InputTextMessageContent(text, parse_mode=ParseMode.HTML),
     )
 
 
@@ -71,7 +100,16 @@ class Catalog:
     def __init__(self, config: CatalogConfig, file_ids: dict[Quote, str]) -> None:
         self.page_size = config.page_size
         self.entries = [
-            (search_key(quote.text), make_result(quote, str(index), file_ids))
+            (
+                search_key(quote.display_text),
+                make_result(
+                    quote,
+                    str(index),
+                    file_ids,
+                    show_source_in_message=config.show_source_in_message,
+                    show_source_in_inline=config.show_source_in_inline,
+                ),
+            )
             for index, quote in enumerate(config.quotes)
         ]
 

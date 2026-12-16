@@ -15,8 +15,7 @@ from subquote_bot.cli import main
 from subquote_bot.config import BotConfig, Quote, load_catalog
 from subquote_bot.preprocess import match_media, preprocess
 
-DIALOGUE_SRT = """\
-1
+DIALOGUE_SRT = """1
 00:00:00,200 --> 00:00:00,700
 <i>Le café est ouvert.</i>
 
@@ -26,26 +25,27 @@ DIALOGUE_SRT = """\
 雨が降るよ。
 """
 
-DIALOGUE_ASS = """\
-[Script Info]
+DIALOGUE_ASS = r"""[Script Info]
 ScriptType: v4.00+
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 Comment: 0,0:00:00.00,0:00:00.20,Default,,0,0,0,,Opening
-Dialogue: 0,0:00:00.20,0:00:00.70,Default,,0,0,0,,{\\i1}Доброе утро!{\\i0}
+Dialogue: 0,0:00:00.20,0:00:00.70,Default,,0,0,0,,{\i1}Доброе утро!{\i0}
 Dialogue: 0,0:00:01.10,0:00:01.90,Default,,0,0,0,,أهلاً بالعالم
 """
 
 
-def write_dialogue_srt(directory: Path) -> Path:
-    path = directory / "dialogue.srt"
+@pytest.fixture
+def dialogue_srt(tmp_path: Path) -> Path:
+    path = tmp_path / "dialogue.srt"
     path.write_text(DIALOGUE_SRT, encoding="utf-8")
     return path
 
 
-def write_dialogue_ass(directory: Path) -> Path:
-    path = directory / "dialogue.ass"
+@pytest.fixture
+def dialogue_ass(tmp_path: Path) -> Path:
+    path = tmp_path / "dialogue.ass"
     path.write_text(DIALOGUE_ASS, encoding="utf-8")
     return path
 
@@ -96,8 +96,9 @@ def check_clip(path: Path, duration: float, frequency: int) -> None:
     assert cycles / duration == pytest.approx(frequency, abs=10)
 
 
-def test_preprocess_default_voice(audio: Path, tmp_path: Path, monkeypatch):
-    srt = write_dialogue_srt(tmp_path)
+def test_preprocess_default_voice(
+    audio: Path, dialogue_srt: Path, tmp_path: Path, monkeypatch
+):
     output = tmp_path / "voice catalog"
     monkeypatch.setenv("BOT_TOKEN", "secret")
     monkeypatch.setenv("UPLOAD_CHAT_ID", "-1009999999999")
@@ -108,7 +109,7 @@ def test_preprocess_default_voice(audio: Path, tmp_path: Path, monkeypatch):
             "subquote-bot",
             "preprocess",
             "--subtitles",
-            str(srt),
+            str(dialogue_srt),
             "--media",
             str(audio),
             "--output",
@@ -123,6 +124,10 @@ def test_preprocess_default_voice(audio: Path, tmp_path: Path, monkeypatch):
         "clips/000001.ogg",
         "clips/000002.ogg",
     ]
+    assert raw["quotes"][0]["work"] == "two tones"
+    assert raw["quotes"][0]["timestamp"] == "00:00:00"
+    assert raw["quotes"][1]["timestamp"] == "00:00:01"
+    assert "episode" not in raw["quotes"][0]
     assert "secret" not in path.read_text()
     assert "-1009999999999" not in path.read_text()
     catalog = load_catalog(config_path=path)
@@ -130,13 +135,25 @@ def test_preprocess_default_voice(audio: Path, tmp_path: Path, monkeypatch):
         build_application(BotConfig("test", "test-token", catalog))
     clips = sorted((output / "clips").glob("*.ogg"))
     assert catalog.quotes == (
-        Quote("Le café est ouvert.", clips[0].resolve(), "voice"),
-        Quote("もうすぐ 雨が降るよ。", clips[1].resolve(), "voice"),
+        Quote(
+            "Le café est ouvert.",
+            clips[0].resolve(),
+            "voice",
+            work="two tones",
+            timestamp="00:00:00",
+        ),
+        Quote(
+            "もうすぐ 雨が降るよ。",
+            clips[1].resolve(),
+            "voice",
+            work="two tones",
+            timestamp="00:00:01",
+        ),
     )
     check_clip(clips[0], 0.5, 440)
     check_clip(clips[1], 0.8, 880)
     with pytest.raises(ValueError, match="empty output"):
-        preprocess(subtitles=srt, media=audio, output=output)
+        preprocess(subtitles=dialogue_srt, media=audio, output=output)
 
     # Moving the generated directory keeps relative paths working.
     relocated = tmp_path / "portable bundle"
@@ -147,17 +164,22 @@ def test_preprocess_default_voice(audio: Path, tmp_path: Path, monkeypatch):
             "Le café est ouvert.",
             (relocated / "clips/000001.ogg").resolve(),
             "voice",
+            work="two tones",
+            timestamp="00:00:00",
         ),
         Quote(
             "もうすぐ 雨が降るよ。",
             (relocated / "clips/000002.ogg").resolve(),
             "voice",
+            work="two tones",
+            timestamp="00:00:01",
         ),
     )
 
 
-def test_preprocess_audio_mode_mp3(audio: Path, tmp_path: Path, monkeypatch):
-    srt = write_dialogue_srt(tmp_path)
+def test_preprocess_audio_mode_mp3(
+    audio: Path, dialogue_srt: Path, tmp_path: Path, monkeypatch
+):
     output = tmp_path / "mp3 catalog"
     monkeypatch.setattr(
         sys,
@@ -166,7 +188,7 @@ def test_preprocess_audio_mode_mp3(audio: Path, tmp_path: Path, monkeypatch):
             "subquote-bot",
             "preprocess",
             "--subtitles",
-            str(srt),
+            str(dialogue_srt),
             "--media",
             str(audio),
             "--audio-mode",
@@ -182,14 +204,28 @@ def test_preprocess_audio_mode_mp3(audio: Path, tmp_path: Path, monkeypatch):
     clips = sorted((output / "clips").glob("*.mp3"))
     config = load_catalog(config_path=path)
     assert config.quotes == (
-        Quote("Le café est ouvert.", clips[0], "audio"),
-        Quote("もうすぐ 雨が降るよ。", clips[1], "audio"),
+        Quote(
+            "Le café est ouvert.",
+            clips[0],
+            "audio",
+            work="two tones",
+            timestamp="00:00:00",
+        ),
+        Quote(
+            "もうすぐ 雨が降るよ。",
+            clips[1],
+            "audio",
+            work="two tones",
+            timestamp="00:00:01",
+        ),
     )
     check_clip(clips[0], 0.5, 440)
     check_clip(clips[1], 0.8, 880)
 
 
-def test_preprocess_video_second_track_and_public_urls(audio: Path, tmp_path: Path):
+def test_preprocess_video_second_track_and_public_urls(
+    audio: Path, dialogue_ass: Path, tmp_path: Path
+):
     video = tmp_path / "episode.mkv"
     subprocess.run(
         [
@@ -221,16 +257,27 @@ def test_preprocess_video_second_track_and_public_urls(audio: Path, tmp_path: Pa
         check=True,
     )
     output = tmp_path / "web"
-    ass = write_dialogue_ass(tmp_path)
     path = preprocess(
         media=video,
-        subtitles=ass,
+        subtitles=dialogue_ass,
         output=output,
         audio_track=1,
     )
     assert load_catalog(config_path=path).quotes == (
-        Quote("Доброе утро!", (output / "clips/000001.ogg").resolve(), "voice"),
-        Quote("أهلاً بالعالم", (output / "clips/000002.ogg").resolve(), "voice"),
+        Quote(
+            "Доброе утро!",
+            (output / "clips/000001.ogg").resolve(),
+            "voice",
+            work="episode",
+            timestamp="00:00:00",
+        ),
+        Quote(
+            "أهلاً بالعالم",
+            (output / "clips/000002.ogg").resolve(),
+            "voice",
+            work="episode",
+            timestamp="00:00:01",
+        ),
     )
     check_clip(output / "clips/000002.ogg", 0.8, 880)
 
@@ -239,8 +286,20 @@ def test_preprocess_video_second_track_and_public_urls(audio: Path, tmp_path: Pa
     raw["url_prefix"] = "https://example.org/series/"
     path.write_text(json.dumps(raw), encoding="utf-8")
     assert load_catalog(config_path=path).quotes == (
-        Quote("Доброе утро!", "https://example.org/series/clips/000001.ogg", "voice"),
-        Quote("أهلاً بالعالم", "https://example.org/series/clips/000002.ogg", "voice"),
+        Quote(
+            "Доброе утро!",
+            "https://example.org/series/clips/000001.ogg",
+            "voice",
+            work="episode",
+            timestamp="00:00:00",
+        ),
+        Quote(
+            "أهلاً بالعالم",
+            "https://example.org/series/clips/000002.ogg",
+            "voice",
+            work="episode",
+            timestamp="00:00:01",
+        ),
     )
 
 
@@ -259,8 +318,20 @@ def test_preprocess_lrc_with_bilingual_and_open_end(audio: Path, tmp_path: Path)
     config = load_catalog(config_path=config_path)
     clips = sorted((output / "clips").glob("*.ogg"))
     assert config.quotes == (
-        Quote("First line 第一句", clips[0], "voice"),
-        Quote("Last line to EOF", clips[1], "voice"),
+        Quote(
+            "First line 第一句",
+            clips[0],
+            "voice",
+            work="two tones",
+            timestamp="00:00:00",
+        ),
+        Quote(
+            "Last line to EOF",
+            clips[1],
+            "voice",
+            work="two tones",
+            timestamp="00:00:01",
+        ),
     )
     check_clip(clips[0], 0.7, 440)
     check_clip(clips[1], 0.8, 880)
@@ -285,8 +356,22 @@ def test_preprocess_multiple_subtitles_auto_match(tmp_path: Path):
     clips = sorted((output / "clips").glob("*.ogg"))
     assert len(clips) == 2
     assert config.quotes == (
-        Quote("Episode one", clips[0], "voice"),
-        Quote("Episode two", clips[1], "voice"),
+        Quote(
+            "Episode one",
+            clips[0],
+            "voice",
+            work="Show",
+            episode="E01",
+            timestamp="00:00:00",
+        ),
+        Quote(
+            "Episode two",
+            clips[1],
+            "voice",
+            work="Show",
+            episode="E02",
+            timestamp="00:00:00",
+        ),
     )
     check_clip(clips[0], 0.5, 440)
     check_clip(clips[1], 0.6, 880)
@@ -304,10 +389,91 @@ def test_preprocess_multiple_subtitles_auto_match(tmp_path: Path):
     config_path_2 = preprocess(
         subtitles=[moved1, moved2], media=media_dir, output=output_dir_match
     )
-    assert [q.text for q in load_catalog(config_path=config_path_2).quotes] == [
-        "Episode one",
-        "Episode two",
+    assert [
+        (q.text, q.work, q.episode, q.timestamp)
+        for q in load_catalog(config_path=config_path_2).quotes
+    ] == [
+        ("Episode one", "Show", "E01", "00:00:00"),
+        ("Episode two", "Show", "E02", "00:00:00"),
     ]
+
+
+def test_preprocess_extracts_work_episode_and_timestamp(tmp_path: Path):
+    subtitle = tmp_path / "Show.S01E02.zh-Hans.forced.srt"
+    subtitle.write_text("1\n00:01:02,900 --> 00:01:03,500\nA line\n", encoding="utf-8")
+    output = tmp_path / "metadata"
+    config_path = preprocess(subtitles=subtitle, output=output)
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    assert raw == {
+        "quotes": [
+            {
+                "text": "A line",
+                "work": "Show",
+                "episode": "S01E02",
+                "timestamp": "00:01:02",
+            }
+        ]
+    }
+    quote = load_catalog(config_path=config_path).quotes[0]
+    assert quote.display_text == "A line\n\nShow · S01E02 · 00:01:02"
+
+
+@pytest.mark.parametrize(
+    ("filename", "work", "episode"),
+    [
+        (
+            "[LoliHouse] FX Senshi Kurumi-chan - 01 "
+            "[WebRip 1080p HEVC-10bit AAC ASSx2].chi.2.ass",
+            "FX Senshi Kurumi-chan",
+            "E01",
+        ),
+        (
+            "[Pussub&VCB-Studio] White Album 2 [03][Hi10p_1080p][x264_2flac].ass",
+            "White Album 2",
+            "E03",
+        ),
+    ],
+)
+def test_preprocess_guessit_keeps_title_numbers_out_of_episodes(
+    tmp_path: Path, filename: str, work: str, episode: str
+):
+    subtitle = tmp_path / filename
+    subtitle.write_text(DIALOGUE_ASS, encoding="utf-8")
+    config_path = preprocess(subtitles=subtitle, output=tmp_path / "out")
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    assert [(entry["work"], entry["episode"]) for entry in raw["quotes"]] == [
+        (work, episode),
+        (work, episode),
+    ]
+
+
+@pytest.mark.parametrize(
+    "subtitle",
+    [
+        "Show.E03.zh-Hans.srt",
+        "Show.E03.zh-Hans.forced.srt",
+        "Show.E03.zh_cn.srt",
+        "Show.E03.zh-Hant.srt",
+        "Show.E03.en-US.srt",
+        "Show.E03.chs&jpn.srt",
+        "Show.E03.chs_jpn.srt",
+    ],
+)
+def test_media_matching_strips_compound_language_tags(tmp_path: Path, subtitle: str):
+    media = tmp_path / "Show.E03.1080p.BluRay.mkv"
+    media.write_bytes(b"")
+    assert match_media(tmp_path / subtitle, [media]) == media
+
+
+def test_preprocess_rejects_invalid_audio_mode_without_clips(tmp_path: Path):
+    subtitle = tmp_path / "episode.srt"
+    subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\nLine\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="audio_mode"):
+        preprocess(
+            subtitles=subtitle,
+            output=tmp_path / "out",
+            audio_mode="flac",  # type: ignore[arg-type]
+        )
 
 
 def test_media_matching_rules(tmp_path: Path):
@@ -393,7 +559,15 @@ def test_preprocess_skips_invalid_time_ranges_and_filters_styles(
     config = load_catalog(config_path=config_path)
     clips = sorted((output / "clips").glob("*.ogg"))
     assert len(clips) == 1
-    assert config.quotes == (Quote("Valid line", clips[0], "voice"),)
+    assert config.quotes == (
+        Quote(
+            "Valid line",
+            clips[0],
+            "voice",
+            work="two tones",
+            timestamp="00:00:00",
+        ),
+    )
     check_clip(clips[0], 0.5, 440)
 
     # All-invalid cues fail cleanly without creating output.
@@ -444,9 +618,11 @@ def test_preprocess_missing_media_falls_back_to_text(
     assert "skipping cue 1 with invalid time range" in caplog.text
     assert not (output / "clips").exists()
     raw = json.loads((output / "config.json").read_text(encoding="utf-8"))
-    assert raw == {"quotes": ["Pure text quote"]}
+    assert raw == {
+        "quotes": [{"text": "Pure text quote", "work": "only", "timestamp": "00:00:01"}]
+    }
     assert load_catalog(config_path=output / "config.json").quotes == (
-        Quote("Pure text quote"),
+        Quote("Pure text quote", work="only", timestamp="00:00:01"),
     )
 
     # Explicit --media stays strict when no matching file exists.
@@ -473,35 +649,12 @@ def test_preprocess_mixed_media_and_text_only(tmp_path: Path, caplog):
     clips = sorted((output / "clips").glob("*.ogg"))
     assert len(clips) == 1
     assert load_catalog(config_path=config_path).quotes == (
-        Quote("Has audio", clips[0], "voice"),
-        Quote("Text only"),
+        Quote(
+            "Has audio",
+            clips[0],
+            "voice",
+            episode="E01",
+            timestamp="00:00:00",
+        ),
+        Quote("Text only", episode="E02", timestamp="00:00:00"),
     )
-
-
-@pytest.mark.parametrize(
-    "subtitle",
-    [
-        "Show.E03.zh-Hans.srt",
-        "Show.E03.zh-Hans.forced.srt",
-        "Show.E03.zh_cn.srt",
-        "Show.E03.zh-Hant.srt",
-        "Show.E03.en-US.srt",
-        "Show.E03.chs&jpn.srt",
-        "Show.E03.chs_jpn.srt",
-    ],
-)
-def test_media_matching_strips_compound_language_tags(tmp_path: Path, subtitle: str):
-    media = tmp_path / "Show.E03.1080p.BluRay.mkv"
-    media.write_bytes(b"")
-    assert match_media(tmp_path / subtitle, [media]) == media
-
-
-def test_preprocess_rejects_invalid_audio_mode_without_clips(tmp_path: Path):
-    subtitle = tmp_path / "episode.srt"
-    subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\nLine\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="audio_mode"):
-        preprocess(
-            subtitles=subtitle,
-            output=tmp_path / "out",
-            audio_mode="flac",  # type: ignore[arg-type]
-        )

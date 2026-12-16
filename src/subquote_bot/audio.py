@@ -13,6 +13,10 @@ from telegram.error import RetryAfter, TelegramError
 from subquote_bot.config import AudioMode, CatalogConfig, Quote
 
 
+def _truncate(text: str, limit: int = 64) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 async def upload(
     bot: Bot,
     chat_id: int | str,
@@ -20,6 +24,8 @@ async def upload(
     data: bytes,
     title: str,
     mode: AudioMode,
+    *,
+    performer: str | None = None,
 ) -> str:
     while True:
         try:
@@ -35,6 +41,7 @@ async def upload(
                     chat_id=chat_id,
                     audio=InputFile(data, filename=path.name),
                     title=title,
+                    performer=performer,
                     disable_notification=True,
                     write_timeout=120,
                 )
@@ -54,7 +61,7 @@ async def upload(
 
 
 async def prepare_audio(bot: Bot, config: CatalogConfig) -> dict[Quote, str]:
-    """Cache by bot and file content (plus title for audio), committing each upload."""
+    """Cache by bot and file content (plus title/source for audio), committing each upload."""
     local: list[tuple[Quote, Path]] = []
     for quote in config.quotes:
         path = quote.audio
@@ -91,7 +98,10 @@ async def prepare_audio(bot: Bot, config: CatalogConfig) -> dict[Quote, str]:
                 file_id = await upload(bot, chat_id, path, data, title, mode)
                 db.execute("INSERT INTO voice VALUES (?, ?, ?)", (*voice_key, file_id))
             else:
-                audio_key = (bot.id, digest, title)
+                source = quote.source_text if config.show_source_in_inline else ""
+                performer = _truncate(source) if source else None
+                cache_key = title if performer is None else f"{title}\x1f{performer}"
+                audio_key = (bot.id, digest, cache_key)
                 row = db.execute(
                     "SELECT file_id FROM audio WHERE bot=? AND digest=? AND title=?",
                     audio_key,
@@ -99,7 +109,9 @@ async def prepare_audio(bot: Bot, config: CatalogConfig) -> dict[Quote, str]:
                 if row:
                     file_ids[quote] = row[0]
                     continue
-                file_id = await upload(bot, chat_id, path, data, title, mode)
+                file_id = await upload(
+                    bot, chat_id, path, data, title, mode, performer=performer
+                )
                 db.execute(
                     "INSERT INTO audio VALUES (?, ?, ?, ?)", (*audio_key, file_id)
                 )

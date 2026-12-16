@@ -44,7 +44,9 @@ entries are kept once.
   per line. It can be combined with subtitles and inline `quotes`; file contents
   come first. Each quote is limited to 4096 characters.
 - `quotes`: a list of plain strings or `{ text = "..." }` objects. Inline text
-  entries are also limited to 4096 characters.
+  entries are also limited to 4096 characters. Objects may include optional
+  `work`, `episode`, and `timestamp` metadata as described under
+  [Voice and audio quotes](#voice-and-audio-quotes).
 
 ### Subtitles and lyrics
 
@@ -116,8 +118,8 @@ uv run subquote-bot --config bots.toml --check
 uv run subquote-bot --config bots.toml
 ```
 
-The snippet above is a minimal example. All bots share one event loop
-and process, and each keeps its own catalog, upload cache, and Telegram client.
+The block above is a minimal example. All bots share one event loop and
+process, and each keeps its own catalog, upload cache, and Telegram client.
 When `--config` is a multi-bot file, single-bot options `--token` and
 `--upload-chat-id` cannot be combined with it. Offline `--check` validates every
 catalog and does not require `token_env` variables to be set.
@@ -152,11 +154,33 @@ quotes = [
     { text = "海浪", audio = "https://cdn.example.org/waves.ogg" },
     { text = "雨声", audio = "天气/rain.ogg" },
     { text = "晚安", audio = "/srv/clips/night.ogg" },
+    {
+        text = "等雨停了，我们就出发。",
+        work = "天气之子",
+        episode = "S01E02",
+        timestamp = "00:12:34",
+    },
 ]
 ```
 
 `text` is used for search and as the message caption or inline title, up to 1024
 characters. If omitted, the filename without its extension is used.
+
+Quote objects can also carry optional `work`, `episode`, and `timestamp`
+strings. They are included in search and shown in inline query results by
+default: text results use the description, voice results append the source to
+the title, and audio results use the performer field. Final sent text and
+captions omit the source by default; set `show_source_in_message = true` in the
+catalog to append a separate italic HTML line joined by ` · `, for example
+`<i>天气之子 · S01E02 · 00:12:34</i>`. Set `show_source_in_inline = false` to
+hide the source from inline results.
+
+Messages and captions use Telegram HTML parse mode, with quote text escaped as
+needed. The formatted plain text and metadata must fit within the
+1024-character caption limit for audio entries or the 4096-character limit for
+text entries. `preprocess` fills these fields from the matched media or
+subtitle filename and the cue start time; you can also edit or remove them in
+the catalog.
 
 | `audio` value | How it is used |
 | --- | --- |
@@ -184,8 +208,8 @@ Upload results are cached in `subquote-bot.sqlite3` beside the top-level
 `--config` file, so that directory must be writable. For a multi-bot service
 configuration all bots share the one cache file beside `bots.toml`, with rows
 keyed by Telegram bot ID. The same bot and file content reuse the cached upload;
-audio mode also keys the cache by title. To force a new upload, stop the bot and
-remove the cache file.
+audio mode also keys the cache by title and the inline source metadata when it
+is shown. To force a new upload, stop the bot and remove the cache file.
 
 ## Option precedence
 

@@ -5,6 +5,7 @@ import logging
 import re
 import subprocess
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unicodedata import normalize
@@ -15,6 +16,7 @@ from subquote_bot.config import (
     MAX_TEXT_LENGTH,
     AudioMode,
     CatalogSettings,
+    format_quote_text,
     resolve_audio,
 )
 from subquote_bot.subtitles import Cue, read_cues
@@ -124,19 +126,69 @@ def _normalize_stem(stem: str) -> str:
     return normalize("NFC", stem).casefold()
 
 
+def _trim_language_tag(stem: str) -> str | None:
+    match = TRAILING_TAG_RE.search(stem)
+    if match is None:
+        return None
+    tag = (match.group(1) or match.group(2) or "").strip()
+    if _normalize_stem(tag) not in LANGUAGE_TAGS:
+        return None
+    trimmed = stem[: match.start()].rstrip("._- ")
+    return trimmed or None
+
+
 def _strip_known_language_tags(stem: str) -> list[str]:
     prefixes = [stem]
     current = stem
-    while match := TRAILING_TAG_RE.search(current):
-        tag = (match.group(1) or match.group(2) or "").strip()
-        if tag not in LANGUAGE_TAGS:
-            break
-        trimmed = current[: match.start()].rstrip("._- ")
-        if not trimmed:
-            break
+    while trimmed := _trim_language_tag(current):
         prefixes.append(trimmed)
         current = trimmed
     return prefixes
+
+
+def format_timestamp(milliseconds: int) -> str:
+    seconds = milliseconds // 1000
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def _format_episode_value(value: object) -> str:
+    if isinstance(value, int):
+        return f"{value:02d}"
+    if isinstance(value, (list, tuple)):
+        return "-E".join(_format_episode_value(item) for item in value)
+    return str(value)
+
+
+@dataclass(frozen=True)
+class PreparedCue:
+    media: Path | None
+    cue: Cue
+    work: str | None
+    episode: str | None
+    timestamp: str
+
+
+def _guess_source_metadata(path: Path) -> tuple[str | None, str | None]:
+    from guessit import guessit
+
+    # Let Guessit classify the full filename itself. Forcing an episode type
+    # or stripping suffix tags first can turn numbers in titles or track labels
+    # into extra episodes, e.g. "White Album 2 [01]" or "... .chi.2.ass".
+    matches = guessit(path.name)
+    raw_title = matches.get("title")
+    if isinstance(raw_title, (list, tuple)):
+        raw_title = raw_title[0] if raw_title else None
+    work = str(raw_title).strip() if raw_title is not None else None
+    raw_episode = matches.get("episode")
+    if raw_episode is None:
+        return work or None, None
+    episode = f"E{_format_episode_value(raw_episode)}"
+    raw_season = matches.get("season")
+    if raw_season is not None:
+        episode = f"S{_format_episode_value(raw_season)}{episode}"
+    return work or None, episode
 
 
 def _pick_unique(subtitle: Path, matches: list[Path]) -> Path:
@@ -361,8 +413,10 @@ def preprocess(
     subtitle_paths = [subtitles] if isinstance(subtitles, Path) else list(subtitles)
     pairs = resolve_media_pairs(subtitle_paths, media)
 
-    tasks: list[tuple[Path | None, Cue]] = []
+    tasks: list[PreparedCue] = []
     for subtitle, media_path in pairs:
+        metadata_source = media_path if media_path is not None else subtitle
+        work, episode = _guess_source_metadata(metadata_source)
         cues = read_cues(
             subtitle,
             subtitle_encoding,
@@ -381,16 +435,20 @@ def preprocess(
                     cue.end,
                 )
                 continue
-            if len(cue.text) > limit:
+            timestamp = format_timestamp(cue.start)
+            display_text = format_quote_text(
+                cue.text, work=work, episode=episode, timestamp=timestamp
+            )
+            if len(display_text) > limit:
                 raise ValueError(
                     f"{subtitle}: cue {index} exceeds the {limit}-character {kind} limit"
                 )
-            tasks.append((media_path, cue))
+            tasks.append(PreparedCue(media_path, cue, work, episode, timestamp))
 
     if not tasks:
         raise ValueError("No valid subtitle cues found")
 
-    total_clips = sum(media_path is not None for media_path, _ in tasks)
+    total_clips = sum(task.media is not None for task in tasks)
     settings = CatalogSettings.model_validate(
         {"audio_mode": audio_mode if total_clips else None}
     )
@@ -403,22 +461,31 @@ def preprocess(
         clips = staging / "clips"
         if total_clips:
             clips.mkdir()
-        quotes: list[str | dict[str, str]] = []
+        quotes: list[dict[str, str]] = []
         clip_index = 0
-        for media_path, cue in tasks:
-            if media_path is None:
-                quotes.append(cue.text)
-                continue
-            clip_index += 1
-            name = f"{clip_index:06}{extension}"
-            extract_clip(
-                media_path, audio_track, cue, clips / name, audio_mode=audio_mode
-            )
-            source = f"clips/{name}"
-            resolve_audio(source, settings, base=staging)
-            quotes.append({"text": cue.text, "audio": source})
-            if clip_index % 50 == 0:
-                print(f"Extracted {clip_index}/{total_clips} clips", flush=True)
+        for task in tasks:
+            entry: dict[str, str] = {"text": task.cue.text}
+            if task.media is not None:
+                clip_index += 1
+                name = f"{clip_index:06}{extension}"
+                extract_clip(
+                    task.media,
+                    audio_track,
+                    task.cue,
+                    clips / name,
+                    audio_mode=audio_mode,
+                )
+                source = f"clips/{name}"
+                resolve_audio(source, settings, base=staging)
+                entry["audio"] = source
+                if clip_index % 50 == 0:
+                    print(f"Extracted {clip_index}/{total_clips} clips", flush=True)
+            if task.work:
+                entry["work"] = task.work
+            if task.episode:
+                entry["episode"] = task.episode
+            entry["timestamp"] = task.timestamp
+            quotes.append(entry)
 
         data = settings.model_dump(
             mode="json", exclude_none=True, exclude_defaults=True

@@ -42,6 +42,76 @@ def test_search_pagination(catalog: Catalog):
     assert catalog.search("月", "2")[1] == ""
 
 
+def test_quote_metadata_formatting_and_search(tmp_path: Path):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "quotes": [
+                    {
+                        "text": "你好",
+                        "work": "Show",
+                        "episode": "S01E02",
+                        "timestamp": "00:01:02",
+                    },
+                    {
+                        "text": "晚安",
+                        "audio": "https://example.org/a.ogg",
+                        "work": "Show",
+                        "episode": "E03",
+                        "timestamp": "00:00:05",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    catalog = Catalog(load_catalog(config_path=path), {})
+
+    results, _ = catalog.search("S01E02")
+    assert len(results) == 1
+    article = results[0].to_dict()
+    message_content = article["input_message_content"]
+    assert message_content["message_text"] == "你好"
+    assert message_content["parse_mode"] == "HTML"
+    assert article["description"] == "Show · S01E02 · 00:01:02"
+
+    results, _ = catalog.search("show e03")
+    assert len(results) == 1
+    assert results[0].to_dict()["title"] == "晚安 · Show · E03 · 00:00:05"
+    assert results[0].to_dict()["caption"] == "晚安"
+    assert results[0].to_dict()["parse_mode"] == "HTML"
+
+
+def test_source_display_configuration(tmp_path: Path):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "show_source_in_message": True,
+                "show_source_in_inline": False,
+                "quotes": [
+                    {
+                        "text": "你好",
+                        "work": "Show",
+                        "episode": "S01E02",
+                        "timestamp": "00:01:02",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    catalog = Catalog(load_catalog(config_path=path), {})
+    results, _ = catalog.search("S01E02")
+    assert len(results) == 1
+    result = results[0].to_dict()
+    message_content = result["input_message_content"]
+    assert message_content["message_text"] == "你好\n\n<i>Show · S01E02 · 00:01:02</i>"
+    assert message_content["parse_mode"] == "HTML"
+    assert result.get("description") is None
+
+
 def test_telegram_round_trip(tmp_path: Path, monkeypatch):
     """Exercise real SDK dispatch and serialization with an offline Bot API."""
     path = tmp_path / "config.toml"
@@ -55,13 +125,14 @@ def test_telegram_round_trip(tmp_path: Path, monkeypatch):
             "雨 <text> & *",
             {{text = "雨声", audio = "a b.mp3"}},
             {{audio = "https://cdn.example.org/雨天.mp3"}},
-            {{text = "下雨", audio = "{clip}"}},
+            {{text = "下雨", audio = "{clip}", work = "Weather", timestamp = "00:00:05"}},
         ]
     """,
         encoding="utf-8",
     )
     config = BotConfig("test", "123:test", load_catalog(config_path=path))
     uploads = []
+    performers = []
     answers = []
 
     async def request(self, url, request_data, **kwargs):
@@ -77,6 +148,7 @@ def test_telegram_round_trip(tmp_path: Path, monkeypatch):
             case "sendAudio":
                 assert request_data.parameters["chat_id"] == 42
                 uploads.append(request_data.multipart_data["audio"][1])
+                performers.append(request_data.parameters.get("performer"))
                 result = {
                     "message_id": 1,
                     "date": 1,
@@ -116,12 +188,14 @@ def test_telegram_round_trip(tmp_path: Path, monkeypatch):
 
     asyncio.run(dispatch())
     assert uploads == [b"first"]
+    assert performers == ["Weather · 00:00:05"]
     answer = answers[0]
     assert answer["inline_query_id"] == "query"
     assert answer["cache_time"] == 0
     assert answer["next_offset"] == ""
     text, relative, absolute, local = answer["results"]
-    assert text["input_message_content"]["message_text"] == "雨 <text> & *"
+    assert text["input_message_content"]["message_text"] == "雨 &lt;text&gt; &amp; *"
+    assert text["input_message_content"]["parse_mode"] == "HTML"
     assert relative["audio_url"] == "https://example.org/clips/a%20b.mp3"
     assert absolute["audio_url"] == "https://cdn.example.org/%E9%9B%A8%E5%A4%A9.mp3"
     assert absolute["caption"] == "雨天"
@@ -134,6 +208,7 @@ def test_telegram_round_trip(tmp_path: Path, monkeypatch):
     clip.write_bytes(b"replacement")
     asyncio.run(dispatch())
     assert uploads == [b"first", b"replacement"]
+    assert performers == ["Weather · 00:00:05", "Weather · 00:00:05"]
 
 
 def test_telegram_voice_round_trip(tmp_path: Path, monkeypatch):

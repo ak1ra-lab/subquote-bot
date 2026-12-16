@@ -37,11 +37,48 @@ all clips and `config.json` succeed, so a failure leaves no partial output.
 ## How clips are generated
 
 Each valid cue creates one clip file such as `clips/000001.ogg` or
-`clips/000001.mp3`, numbered in input order. The cue text is used for search
-and as the message caption. The same line at different times produces separate
-clips with their own recordings. Timestamps must align with the media: the
-program seeks directly to the requested audio track and includes music and
-ambient sound.
+`clips/000001.mp3`, numbered in input order. The same line at different times
+produces separate clips with their own recordings. Timestamps must align with
+the media: the program seeks directly to the requested audio track and includes
+music and ambient sound.
+
+Each generated entry also carries source metadata:
+
+- `work` and `episode`: normalized from the matched media filename with
+  [Guessit](https://github.com/guessit-io/guessit), falling back to the
+  subtitle filename. For example, `Show.S01E02.1080p.mkv` yields
+  `work = "Show"` and `episode = "S01E02"`; `Anime - 01 [1080p].wav` yields
+  `work = "Anime"` and `episode = "E01"`.
+- `timestamp`: the cue start time, formatted as `HH:MM:SS`.
+
+The metadata is stored in `config.json`, including text-only outputs:
+
+```json
+{
+  "text": "Le café est ouvert.",
+  "audio": "clips/000001.ogg",
+  "work": "Show",
+  "episode": "S01E02",
+  "timestamp": "00:01:20"
+}
+```
+
+Generated metadata is shown in inline search results by default, while final
+sent text and captions omit it by default. Set `show_source_in_message = true`
+in the catalog to append the attribution below the quote as one compact italic
+HTML line separated by ` · `, and set `show_source_in_inline = false` to hide it
+from inline results. The plain text is always used for search:
+
+```text
+Le café est ouvert.
+
+Show · S01E02 · 00:01:20
+```
+
+Telegram does not support arbitrary font sizes, so the bot uses HTML parse mode
+and wraps only the optional attribution line in `<i>` tags. The text and
+metadata share the Telegram caption or text limit, so preprocessing fails if
+the formatted result is too long.
 
 Cues with invalid time ranges, such as a zero duration, inverted start/end, or
 negative start, are skipped with a warning. If every cue is invalid, no output
@@ -88,7 +125,8 @@ styles before extraction.
 Generated config entries always use relative paths such as
 `clips/000001.ogg` relative to `config.json`, so the whole output directory is
 portable and can be moved or mounted into a container. Text-only outputs still
-write `config.json` with plain quote strings and no `clips/` directory.
+write `config.json` with quote objects containing `text` and source metadata,
+and no `clips/` directory.
 
 Local clips need an upload chat at runtime. Pass it when starting a single bot
 via `--upload-chat-id` or `UPLOAD_CHAT_ID` (precedence: `--upload-chat-id` >

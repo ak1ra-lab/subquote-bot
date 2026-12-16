@@ -52,8 +52,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Telegram inline quote bot",
         epilog=(
-            "The run command is optional. "
-            "Example: subquote-bot --config examples/config.toml"
+            "The run command is optional. Example: subquote-bot --config config.toml"
         ),
     )
     parser.add_argument(

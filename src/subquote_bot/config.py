@@ -5,6 +5,7 @@ import os
 import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from html import escape
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import unquote, urlsplit
@@ -43,6 +44,9 @@ class Entry(BaseModel):
 
     text: NonEmpty | None = None
     audio: NonEmpty | None = None
+    work: NonEmpty | None = None
+    episode: NonEmpty | None = None
+    timestamp: NonEmpty | None = None
 
 
 class CatalogSettings(BaseModel):
@@ -58,6 +62,8 @@ class CatalogSettings(BaseModel):
     url_prefix: HttpUrl | None = None
     upload_chat_id: int | NonEmpty | None = None
     page_size: int = Field(default=10, ge=1, le=50)
+    show_source_in_message: bool = False
+    show_source_in_inline: bool = True
 
 
 class BotSettings(BaseModel):
@@ -89,11 +95,79 @@ class ServiceSettings(BaseModel):
         return self
 
 
+def _quote_attribution(
+    work: str | None, episode: str | None, timestamp: str | None
+) -> str:
+    return " · ".join(value for value in (work, episode, timestamp) if value)
+
+
+def format_quote_text(
+    text: str,
+    *,
+    work: str | None = None,
+    episode: str | None = None,
+    timestamp: str | None = None,
+) -> str:
+    attribution = _quote_attribution(work, episode, timestamp)
+    return f"{text}\n\n{attribution}" if attribution else text
+
+
+def format_quote_html(
+    text: str,
+    *,
+    work: str | None = None,
+    episode: str | None = None,
+    timestamp: str | None = None,
+    include_source: bool = True,
+) -> str:
+    escaped_text = escape(text)
+    if not include_source:
+        return escaped_text
+    attribution = _quote_attribution(work, episode, timestamp)
+    if not attribution:
+        return escaped_text
+    return f"{escaped_text}\n\n<i>{escape(attribution)}</i>"
+
+
 @dataclass(frozen=True)
 class Quote:
     text: str
     audio: str | Path | None = None
     audio_mode: AudioMode | None = None
+    work: str | None = None
+    episode: str | None = None
+    timestamp: str | None = None
+
+    @property
+    def source_text(self) -> str:
+        return _quote_attribution(self.work, self.episode, self.timestamp)
+
+    @property
+    def display_text(self) -> str:
+        return format_quote_text(
+            self.text,
+            work=self.work,
+            episode=self.episode,
+            timestamp=self.timestamp,
+        )
+
+    @property
+    def display_html(self) -> str:
+        return format_quote_html(
+            self.text,
+            work=self.work,
+            episode=self.episode,
+            timestamp=self.timestamp,
+        )
+
+    def html_text(self, *, include_source: bool = True) -> str:
+        return format_quote_html(
+            self.text,
+            work=self.work,
+            episode=self.episode,
+            timestamp=self.timestamp,
+            include_source=include_source,
+        )
 
 
 @dataclass(frozen=True)
@@ -102,6 +176,8 @@ class CatalogConfig:
     page_size: int
     upload_chat_id: int | str | None
     cache_path: Path
+    show_source_in_message: bool = False
+    show_source_in_inline: bool = True
 
 
 @dataclass(frozen=True)
@@ -218,13 +294,25 @@ def make_quote(
     if entry.audio is None:
         if not entry.text:
             raise ValueError("Expected text or audio")
-        return Quote(entry.text)
+        return Quote(
+            entry.text,
+            work=entry.work,
+            episode=entry.episode,
+            timestamp=entry.timestamp,
+        )
     audio, resolved_mode = resolve_audio(entry.audio, settings, base=base)
     filename = audio if isinstance(audio, Path) else Path(unquote(urlsplit(audio).path))
     title = entry.text or filename.stem
     if not title.strip():
         raise ValueError("Cannot infer an audio title. Provide text")
-    return Quote(title, audio, resolved_mode)
+    return Quote(
+        title,
+        audio,
+        resolved_mode,
+        work=entry.work,
+        episode=entry.episode,
+        timestamp=entry.timestamp,
+    )
 
 
 def _read_text_quotes(path: Path) -> list[Quote]:
@@ -291,7 +379,7 @@ def _build_catalog(
         except ValueError as exc:
             raise ValueError(f"quotes[{index}]: {exc}") from exc
         limit = MAX_AUDIO_TEXT_LENGTH if quote.audio else MAX_TEXT_LENGTH
-        if len(quote.text) > limit:
+        if len(quote.display_text) > limit:
             raise ValueError(f"quotes[{index}] quote exceeds {limit} characters")
         quotes.append(quote)
 
@@ -308,6 +396,8 @@ def _build_catalog(
         page_size=settings.page_size,
         upload_chat_id=resolved_upload_chat_id,
         cache_path=cache_path,
+        show_source_in_message=settings.show_source_in_message,
+        show_source_in_inline=settings.show_source_in_inline,
     )
 
 

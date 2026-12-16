@@ -6,6 +6,7 @@ authors = [{ name = "ak1ra", email = "git@ak1ra.xyz" }]
 dependencies = [
     "argcomplete>=3.9.1",
     "charset-normalizer>=3,<4",
+    "guessit>=4,<5",
     "pydantic>=2.10,<3",
     "pysubs2>=1.8,<2",
     "python-telegram-bot>=22,<23",

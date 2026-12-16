@@ -68,7 +68,7 @@ def test_multiple_subtitles_and_unicode_search(tmp_path: Path, monkeypatch, caps
     )
     catalog = Catalog(config, {})
     for query, expected in [
-        ("CAFE\u0301 STRASSE", "Café & Straße"),
+        ("CAFE\u0301 STRASSE", "Café &amp; Straße"),
         ("ПРИВЕТ", "Привет, мир!"),
         ("🌍", "ようこそ 🌍"),
         ("中文翻译", "日本語の歌詞 中文翻译"),
@@ -128,6 +128,19 @@ def test_auto_detect_encoding(tmp_path: Path, encoding: str, sample: str):
         encoding=encoding,
     )
     assert read_cues(subtitle) == [Cue(sample, 200, 1500)]
+
+
+def test_explicit_encoding_strips_utf8_bom(tmp_path: Path):
+    srt = tmp_path / "episode.srt"
+    srt.write_text("1\n00:00:00,200 --> 00:00:00,700\nHello\n", encoding="utf-8-sig")
+    lrc = tmp_path / "song.lrc"
+    lrc.write_text("[00:00.20]First\n[00:01.00]Second\n", encoding="utf-8-sig")
+
+    assert read_cues(srt, encoding="utf-8") == [Cue("Hello", 200, 700)]
+    assert read_cues(lrc, encoding="utf-8") == [
+        Cue("First", 200, 1000),
+        Cue("Second", 1000, None),
+    ]
 
 
 def test_relative_paths_and_explicit_encoding(tmp_path: Path):
