@@ -28,8 +28,21 @@ uv run subquote-bot --config config.toml
 1. `quotes_file`
 2. `subtitles`
 3. `quotes`
+4. `quotes_db`（由 `preprocess` 生成的 SQLite 语录库，通过 FTS5 按需查询，不会把全部语录加载进内存）
 
-配置中的 `quotes_file`、`subtitles` 和相对本地音频路径均以该目录文件所在目录为基准。每条语录都会去掉首尾空白；文本文件中的空行会被跳过，完全相同的条目只保留一次。
+配置中的 `quotes_db`、`quotes_file`、`subtitles` 和相对本地音频路径均以该目录文件所在目录为基准。每条语录都会去掉首尾空白；文本文件中的空行会被跳过，完全相同的内存条目只保留一次。
+
+### SQLite 语录数据库
+
+数十万句规模的多番剧聚合目录使用 [`preprocess`](preprocessing.md) 生成的 `catalog.sqlite3`。既可以直接传给 `--config`（单机器人需同时提供 `BOT_TOKEN` 或 `--token`），也可以在 `bots.toml` 中直接引用；如果单机器人需要覆盖显示选项或混排手写语录，也可以在配置文件中通过 `quotes_db` 引用：
+
+```bash
+uv run subquote-bot --config anime/catalog.sqlite3 --check
+export BOT_TOKEN='换成你的 token'
+uv run subquote-bot --config anime/catalog.sqlite3
+```
+
+语录直接存放在 SQLite 中，启动无需全量加载进内存：关键词搜索使用 FTS5 `trigram` 索引（对 1–2 字短词自动走精确子串回退），空查询随机抽取使用主键拒绝采样（O(1) 延迟）。`catalog.sqlite3` 采用 WAL 模式，在线追加新番后无需重启机器人即可搜索。它与运行时缓存库 `subquote-bot.sqlite3` 分离，便于 `rsync` 同步新番而不覆盖服务端已缓存的 Telegram `file_id`。
 
 ### 文本来源
 
@@ -59,22 +72,26 @@ ASS 样式过滤可在配置中使用 `include_styles` / `exclude_styles`，或�
 
 ```toml
 [bots.rain]
-catalog = "rain/config.json"
+catalog = "rain/catalog.sqlite3"
 token_env = "RAIN_BOT_TOKEN"
 
 [bots.night]
 catalog = "night/config.json"
 token = "换成你的 token"
 # upload_chat_id = -1001234567890
+# url_prefix = "https://media.example.org/night/"
+# page_size = 15
+# show_source_in_message = true
+# show_source_in_inline = true
 ```
 
 YAML 或 JSON 中对应的是以机器人名称为键的 `bots` mapping。
 
 每个表的键就是用于日志和错误信息的机器人名称，必须匹配 `^[A-Za-z0-9._-]+$`，且不能是 `.` 或 `..`。每个机器人表包含：
 
-- `catalog`：语录目录文件路径，相对于服务配置所在目录；目录内部的路径仍相对于该目录文件所在目录。
+- `catalog`：语录目录配置文件或 `catalog.sqlite3` 路径，相对于服务配置所在目录；目录内部的路径仍相对于该目录所在目录。
 - `token_env`（环境变量名）或 `token`（字面值）二选一。建议使用 `token_env`，避免把凭据写入配置文件。
-- 可选的 `upload_chat_id`，覆盖目录中的本地音频上传聊天设置。
+- 可选覆盖项：`upload_chat_id`、`url_prefix`、`page_size`、`show_source_in_message`、`show_source_in_inline`（当 `catalog` 直接指向 `catalog.sqlite3` 时无需额外写一层 `config.json`）。
 
 同一服务中的所有机器人共享服务配置文件旁的 `subquote-bot.sqlite3` 上传缓存。缓存记录按 Telegram 机器人 ID 区分，每个机器人只使用自己的 `file_id`。
 
@@ -126,15 +143,19 @@ quotes = [
 | --- | --- |
 | 完整 HTTP(S) URL | 按 `audio_mode` 作为远程[语音条](https://core.telegram.org/bots/api#inlinequeryresultvoice)（`.ogg`）或[音频](https://core.telegram.org/bots/api#inlinequeryresultaudio)（`.mp3`）使用 |
 | 配置了 `url_prefix` 的相对路径 | 拼到 `url_prefix` 下；上例会解析为 `https://media.example.org/clips/天气/rain.ogg` |
-| 未配置 `url_prefix` 的相对路径，或本地绝对路径 | 相对路径以目录文件所在目录为基准，启动时通过 [sendVoice](https://core.telegram.org/bots/api#sendvoice) / [sendAudio](https://core.telegram.org/bots/api#sendaudio) 上传，之后用 `file_id` 返回结果 |
+| 未配置 `url_prefix` 的相对路径，或本地绝对路径 | 相对路径以目录文件所在目录为基准，首次被 inline 查询命中时通过 [sendVoice](https://core.telegram.org/bots/api#sendvoice) / [sendAudio](https://core.telegram.org/bots/api#sendaudio) 惰性上传，之后用缓存的 `file_id` 返回结果 |
 
 远程 URL 必须是 Telegram 能直接访问的绝对 `http://` 或 `https://` 地址，并提供正确格式的文件：语音条需 OGG Opus，音频需 MP3。[inline 结果中的 URL 对用户可见](https://core.telegram.org/bots/api#inlinequeryresult)，请勿使用包含私密凭据的地址。`url_prefix` 不能包含查询参数或片段，相对音频路径也必须位于该前缀之下。
 
 ### 本地上传
 
-本地音频需要配置 `upload_chat_id`：可以是数字聊天 ID，或具有发帖权限的频道用户名（如 `"@my_channel"`）。建议使用专用私密频道。**首次启动会向该聊天逐条发送切片**，请先确认目标聊天和语录数量。文件必须非空、不超过 50 MB，且扩展名 `.ogg` 或 `.mp3` 与所选模式一致。生成的 `file_id` 绑定到机器人本身，可在任意其他群组和私聊中复用。所有能调用机器人的用户都可以搜索并发送这些语录。
+本地音频需要配置 `upload_chat_id`：可以是数字聊天 ID，或具有发帖权限的频道用户名（如 `"@my_channel"`）。高频使用时推荐设为 Bot Owner 与机器人的私聊（先向机器人发送 `/start`），因为 Telegram 对私聊的频率上限高于群组和频道（群组/频道限制约 20 条/分钟）。
 
-上传结果缓存在顶层 `--config` 文件旁的 `subquote-bot.sqlite3` 中，因此该目录必须可写。多机器人服务配置中，所有机器人共享 `bots.toml` 旁的同一个缓存文件，记录按 Telegram 机器人 ID 区分。相同机器人和文件内容会复用上传结果（音频模式还按标题以及 inline 中显示的来源信息区分）。需要强制重新上传时，请在停机后移走缓存文件。
+**机器人启动时不会批量上传本地切片**，而是在某条语录首次被 inline 查询抽中或搜中时按需惰性上传，并配合有限并发与 single-flight 去重（并发命中同一条时只上传一次）。如果触发较长的 Telegram `RetryAfter` 限流或接近 inline 查询超时上限，机器人会优先返回本页已缓存或已上传成功的音频条；若整页一条都没就绪，则降级返回纯文本结果，避免查询超时无响应。
+
+文件必须非空、不超过 50 MB，且扩展名 `.ogg` 或 `.mp3` 与所选模式一致。生成的 `file_id` 绑定到机器人本身，可在任意其他群组和私聊中复用。所有能调用机器人的用户都可以搜索并发送这些语录。
+
+上传结果缓存在顶层 `--config` 文件旁的 `subquote-bot.sqlite3` 中（与目录内的 `catalog.sqlite3` 分离），因此该目录必须可写。多机器人服务配置中，所有机器人共享 `bots.toml` 旁的同一个缓存文件，记录按 Telegram 机器人 ID 区分。相同机器人和文件内容摘要会复用上传结果（SQLite 目录命中缓存时无需读盘；音频模式还按标题以及 inline 中显示的来源信息区分）。需要强制重新上传时，请在停机后移走缓存文件。
 
 ## 选项优先级
 

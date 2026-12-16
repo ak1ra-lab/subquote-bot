@@ -42,8 +42,8 @@
           - subquote_bot_entry.value['src'] | string | length > 0
           - subquote_bot_entry.value['token'] is defined
           - subquote_bot_entry.value['token'] | string | length > 0
-          - subquote_bot_entry.value['catalog_file'] | default('config.json') is ansible.builtin.regex('^[A-Za-z0-9][A-Za-z0-9._-]*$')
-          - "'..' not in (subquote_bot_entry.value['catalog_file'] | default('config.json'))"
+          - subquote_bot_entry.value['catalog_file'] | default('catalog.sqlite3') is ansible.builtin.regex('^[A-Za-z0-9][A-Za-z0-9._-]*$')
+          - "'..' not in (subquote_bot_entry.value['catalog_file'] | default('catalog.sqlite3'))"
         fail_msg: "Each bot requires a safe name, src directory, and token."
       loop: '{{ _subquote_bot_bots | ansible.builtin.dict2items }}'
       loop_control:
@@ -118,10 +118,11 @@
     # NOTE: ansible.posix.synchronize invokes local rsync over SSH and bypasses
     # Ansible's become password prompt. Non-root SSH users therefore require
     # passwordless sudo (NOPASSWD) on the target host, and rsync must exist on
-    # both the control node and target host. Local or legacy cache files
-    # (subquote-bot.sqlite3* and .subquote-bot.sqlite3*) are excluded so
-    # delete=true only prunes old clips; the active service cache lives beside
-    # bots.toml in the state root.
+    # both the control node and target host. Only catalog.sqlite3 is synced;
+    # all other *.sqlite3* files (upload caches and WAL/SHM/journal sidecars)
+    # and clips/.tmp/ are excluded so delete=true only prunes old clips without
+    # disturbing a running WAL catalog or breaking idempotence. The active
+    # upload cache lives beside bots.yaml in the state root.
     - name: "Synchronize bot catalogs and clips to remote host"
       ansible.posix.synchronize:
         src: >-
@@ -139,8 +140,9 @@
         rsync_opts:
           - '--chown={{ _subquote_bot_user }}:{{ _subquote_bot_group }}'
           - "--chmod=D0700,F0600"
-          - "--exclude=subquote-bot.sqlite3*"
-          - "--exclude=.subquote-bot.sqlite3*"
+          - "--include=catalog.sqlite3"
+          - "--exclude=*.sqlite3*"
+          - "--exclude=clips/.tmp/"
       loop: '{{ _subquote_bot_bots | ansible.builtin.dict2items }}'
       loop_control:
         loop_var: subquote_bot_entry
@@ -148,16 +150,49 @@
       notify:
         - "Restart subquote-bot service"
 
-    - name: "Render subquote-bot service configuration"
-      ansible.builtin.template:
-        src: "templates/bots.toml.j2"
-        dest: '{{ [_subquote_bot_state_root, "bots.toml"] | ansible.builtin.path_join }}'
+    - name: "Build subquote-bot service configuration"
+      ansible.builtin.set_fact:
+        _subquote_bot_rendered_bots: >-
+          {{
+            _subquote_bot_rendered_bots | default({}) | ansible.builtin.combine({
+              subquote_bot_entry.key: (
+                subquote_bot_entry.value
+                | ansible.builtin.dict2items
+                | rejectattr('key', 'in', ['src', 'catalog_file'])
+                | ansible.builtin.items2dict
+                | ansible.builtin.combine({
+                    'catalog': [
+                      subquote_bot_entry.key,
+                      subquote_bot_entry.value['catalog_file'] | default('catalog.sqlite3'),
+                    ] | ansible.builtin.path_join,
+                  })
+              ),
+            })
+          }}
+      loop: '{{ _subquote_bot_bots | ansible.builtin.dict2items }}'
+      loop_control:
+        loop_var: subquote_bot_entry
+        label: '{{ subquote_bot_entry.key }}'
+      no_log: true
+
+    - name: "Write subquote-bot service configuration"
+      ansible.builtin.copy:
+        content: |
+          # Managed by Ansible.
+          ---
+          {{ {'bots': _subquote_bot_rendered_bots} | ansible.builtin.to_nice_yaml(indent=2) -}}
+        dest: '{{ [_subquote_bot_state_root, "bots.yaml"] | ansible.builtin.path_join }}'
         owner: '{{ _subquote_bot_user }}'
         group: '{{ _subquote_bot_group }}'
         mode: "0600"
       no_log: true
       notify:
         - "Restart subquote-bot service"
+
+    - name: "Remove legacy bots.toml service configuration"
+      ansible.builtin.file:
+        path: '{{ [_subquote_bot_state_root, "bots.toml"] | ansible.builtin.path_join }}'
+        state: absent
 
     - name: "Validate subquote-bot configuration offline before starting service"
       when: not ansible_check_mode
@@ -168,7 +203,7 @@
           - '{{ [_subquote_bot_venv_dir, "bin", "subquote-bot"] | ansible.builtin.path_join }}'
           - "run"
           - "--config"
-          - '{{ [_subquote_bot_state_root, "bots.toml"] | ansible.builtin.path_join }}'
+          - '{{ [_subquote_bot_state_root, "bots.yaml"] | ansible.builtin.path_join }}'
           - "--check"
       changed_when: false
 

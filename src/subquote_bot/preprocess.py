@@ -515,28 +515,6 @@ def _validate_output_dir(output: Path) -> None:
             f"Output directory is not empty and has no {CATALOG_DB_FILENAME}: {output}"
         )
 
-    config_path = output / "config.json"
-    if config_path.is_file():
-        try:
-            doc = json.loads(config_path.read_text(encoding="utf-8-sig"))
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Invalid existing config.json in {output}") from exc
-        if not isinstance(doc, dict) or not doc.get("quotes_db"):
-            raise ValueError(
-                f"Existing {config_path} does not use quotes_db; "
-                "choose a new output directory"
-            )
-
-
-def _ensure_catalog_config(output: Path) -> Path:
-    config_path = output / "config.json"
-    if not config_path.exists():
-        data = {"quotes_db": CATALOG_DB_FILENAME}
-        config_path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-    return config_path
-
 
 def preprocess(
     *,
@@ -792,7 +770,7 @@ def preprocess(
                 )
                 committed_sources += 1
 
-        return _ensure_catalog_config(output)
+        return db_path
     except Exception:
         if created_output and committed_sources == 0:
             shutil.rmtree(output, ignore_errors=True)

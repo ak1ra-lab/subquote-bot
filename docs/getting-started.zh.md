@@ -41,7 +41,7 @@ uv run subquote-bot --config config.toml --check
 
 `run` 统一通过 `--config` 加载配置。配置支持 TOML、YAML 或 JSON 语录目录，可同时组合 `quotes_file`（一行一句的 UTF-8 文本文件）、`subtitles`（一个或多个 SRT、ASS 或 LRC 文件）和 `quotes`；也可以是以机器人名称为键的 `bots` 表形式的多机器人服务配置。单机器人可以用 `--token` 和 `--upload-chat-id` 可选地覆盖运行时凭据和本地上传聊天，多机器人配置不能与这两个选项同用。
 
-`preprocess` 按字幕时间轴从本地媒体切出语音/音频，并生成可直接使用的 `config.json`；详见[预处理](preprocessing.md)。
+`preprocess` 按字幕时间轴从本地媒体切出语音/音频，并生成可直接使用的 `catalog.sqlite3` 目录；详见[预处理](preprocessing.md)。
 
 完整配置项、搜索行为、字幕处理和语音/音频来源见[配置](configuration.md)。
 
@@ -61,7 +61,7 @@ docker compose up --build
 
 ```bash
 docker compose run --rm app preprocess --subtitles /config/episode.ass --media /config/episode.mkv --output /config/episode
-docker compose run --rm app --config /config/episode/config.json --check
+docker compose run --rm app --config /config/episode/catalog.sqlite3 --check
 ```
 
 接下来可以阅读[配置](configuration.md)或[预处理](preprocessing.md)。

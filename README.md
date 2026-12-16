@@ -10,7 +10,7 @@ Type `@your_bot` and a space in any Telegram chat to sample a random set of quot
 
 - Load UTF-8 text files, SRT / ASS / LRC subtitles and lyrics (with automatic encoding detection and ASS style filters), or TOML / YAML / JSON catalogs.
 - Search Unicode text with case folding and NFC normalization; multi-term queries require all terms and paginate results.
-- Slice Opus voice clips (`.ogg`, default) or MP3 audio clips (`.mp3`) from local media with FFmpeg using subtitle timestamps, or serve clips from public URLs; preprocessing automatically records work, episode, and cue timestamp metadata.
+- Slice Opus voice clips (`.ogg`, default) or MP3 audio clips (`.mp3`) from local media with FFmpeg into sharded content-addressed clips and an incremental SQLite FTS5 `catalog.sqlite3` (with lazy per-query Telegram uploads and `catalog stats`/`remove`/`gc` management), or serve clips from public URLs.
 - Run multiple bots in one process sharing a single runtime and upload cache, with content-only catalogs kept separate from credentials.
 
 ## Quick start

@@ -134,6 +134,13 @@ class WorkStats:
     audio_count: int
 
 
+@dataclass(frozen=True)
+class CatalogGCResult:
+    orphan_files: int
+    orphan_bytes: int
+    deleted: bool
+
+
 class QuoteStore(Protocol):
     def count(self) -> int: ...
 
@@ -438,6 +445,85 @@ def optimize_catalog_db(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT INTO quotes_fts(quotes_fts) VALUES ('optimize')")
     conn.commit()
     conn.execute("VACUUM")
+
+
+def resolve_catalog_db(target: Path) -> tuple[Path, Path]:
+    """Resolve a catalog directory, config file, or sqlite DB to (db_path, base_dir)."""
+    resolved = target.resolve()
+    if resolved.is_dir():
+        db_path = resolved / CATALOG_DB_FILENAME
+        if not db_path.is_file():
+            raise ValueError(f"Catalog database not found: {db_path}")
+        return db_path, resolved
+    if not resolved.exists():
+        raise ValueError(f"Catalog path not found: {resolved}")
+    if resolved.suffix.lower() in {".sqlite", ".sqlite3", ".db"}:
+        return resolved, resolved.parent
+
+    from subquote_bot.config import _load_catalog_settings
+
+    settings = _load_catalog_settings(resolved)
+    if settings.quotes_db is None:
+        raise ValueError(f"{resolved} does not configure quotes_db")
+    db_path = (resolved.parent / settings.quotes_db).resolve()
+    if not db_path.is_file():
+        raise ValueError(f"Catalog database not found: {db_path}")
+    return db_path, resolved.parent
+
+
+def gc_catalog_clips(
+    conn: sqlite3.Connection,
+    *,
+    base_dir: Path,
+    dry_run: bool = False,
+) -> CatalogGCResult:
+    """Find (and optionally delete) files under clips/ unreferenced by quotes."""
+    clips_dir = base_dir / "clips"
+    if not clips_dir.is_dir():
+        return CatalogGCResult(orphan_files=0, orphan_bytes=0, deleted=not dry_run)
+
+    referenced: set[Path] = set()
+    for audio_path in list_referenced_audio_paths(conn):
+        parts = urlsplit(audio_path)
+        if parts.scheme in {"http", "https"}:
+            continue
+        path = Path(audio_path)
+        resolved = path.resolve() if path.is_absolute() else (base_dir / path).resolve()
+        referenced.add(resolved)
+
+    orphan_files = 0
+    orphan_bytes = 0
+    for file_path in sorted(clips_dir.rglob("*")):
+        if not file_path.is_file():
+            continue
+        if file_path.resolve() in referenced:
+            continue
+        orphan_files += 1
+        orphan_bytes += file_path.stat().st_size
+        if not dry_run:
+            file_path.unlink(missing_ok=True)
+
+    if not dry_run:
+        # Remove empty subdirectories (bottom-up) and clips/ itself if empty.
+        for directory in sorted(
+            (p for p in clips_dir.rglob("*") if p.is_dir()),
+            key=lambda p: len(p.parts),
+            reverse=True,
+        ):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+        try:
+            clips_dir.rmdir()
+        except OSError:
+            pass
+
+    return CatalogGCResult(
+        orphan_files=orphan_files,
+        orphan_bytes=orphan_bytes,
+        deleted=not dry_run,
+    )
 
 
 def _fts_quote(term: str) -> str:

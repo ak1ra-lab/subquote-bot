@@ -64,7 +64,7 @@ def create_parser() -> argparse.ArgumentParser:
         "--config",
         type=Path,
         required=True,
-        help="TOML, YAML or JSON catalog or multi-bot configuration file",
+        help="TOML, YAML, JSON configuration file or catalog.sqlite3",
     )
     run.add_argument(
         "--upload-chat-id",
@@ -83,7 +83,7 @@ def create_parser() -> argparse.ArgumentParser:
 
     prepare = commands.add_parser(
         "preprocess",
-        help="Extract voice/audio clips and populate catalog.sqlite3",
+        help="Extract voice/audio clips and write catalog.sqlite3",
     )
     prepare.add_argument(
         "--subtitles",
@@ -132,6 +132,56 @@ def create_parser() -> argparse.ArgumentParser:
         type=Path,
         required=True,
         help="Output catalog directory (created or updated incrementally)",
+    )
+
+    catalog = commands.add_parser(
+        "catalog", help="Inspect or maintain a SQLite quote catalog"
+    )
+    catalog_commands = catalog.add_subparsers(dest="catalog_command", required=True)
+
+    stats = catalog_commands.add_parser(
+        "stats", help="Show source, quote, and audio counts by work"
+    )
+    stats.add_argument(
+        "--catalog",
+        type=Path,
+        required=True,
+        help="Catalog directory, config file, or catalog.sqlite3 path",
+    )
+
+    remove = catalog_commands.add_parser(
+        "remove", help="Remove quotes by work name or subtitle filename"
+    )
+    remove.add_argument(
+        "--catalog",
+        type=Path,
+        required=True,
+        help="Catalog directory, config file, or catalog.sqlite3 path",
+    )
+    remove_target = remove.add_mutually_exclusive_group(required=True)
+    remove_target.add_argument("--work", help="Remove all sources with this work title")
+    remove_target.add_argument(
+        "--source", help="Remove a specific source by its subtitle filename"
+    )
+
+    gc = catalog_commands.add_parser(
+        "gc", help="Delete unreferenced clip files and optionally compact the database"
+    )
+    gc.add_argument(
+        "--catalog",
+        type=Path,
+        required=True,
+        help="Catalog directory, config file, or catalog.sqlite3 path",
+    )
+    gc.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report orphan clip files without deleting them",
+    )
+    gc.add_argument(
+        "--vacuum",
+        action="store_true",
+        help="Optimize the FTS5 index and VACUUM catalog.sqlite3",
     )
     return parser
 
@@ -204,6 +254,69 @@ def run_preprocess(args: argparse.Namespace) -> None:
         )
 
 
+def run_catalog(args: argparse.Namespace) -> None:
+    from contextlib import closing
+
+    from subquote_bot.store import (
+        gc_catalog_clips,
+        init_catalog_db,
+        list_work_stats,
+        optimize_catalog_db,
+        remove_sources,
+        resolve_catalog_db,
+    )
+
+    db_path, base_dir = resolve_catalog_db(args.catalog)
+
+    if args.catalog_command == "stats":
+        from subquote_bot.store import connect_catalog_db, inspect_catalog_db
+
+        inspect_catalog_db(db_path)
+        with closing(connect_catalog_db(db_path, read_only=True)) as conn:
+            stats = list_work_stats(conn)
+        total_sources = sum(item.source_count for item in stats)
+        total_quotes = sum(item.quote_count for item in stats)
+        total_audio = sum(item.audio_count for item in stats)
+        print(
+            f"Total: {total_sources} sources, {total_quotes} quotes, {total_audio} audio"
+        )
+        for item in stats:
+            label = item.work if item.work is not None else "(untitled)"
+            print(
+                f"  {label}: {item.source_count} sources, "
+                f"{item.quote_count} quotes, {item.audio_count} audio"
+            )
+        return
+
+    if args.catalog_command == "remove":
+        with closing(init_catalog_db(db_path)) as conn:
+            sources_deleted, quotes_deleted = remove_sources(
+                conn, work=args.work, subtitle_name=args.source
+            )
+        if sources_deleted == 0:
+            print("No matching sources found")
+            return
+        print(f"Removed {sources_deleted} sources and {quotes_deleted} quotes")
+        if (base_dir / "clips").is_dir():
+            print(
+                f"Run 'subquote-bot catalog gc --catalog {args.catalog}' "
+                "to delete unreferenced clips."
+            )
+        return
+
+    if args.catalog_command == "gc":
+        with closing(init_catalog_db(db_path)) as conn:
+            result = gc_catalog_clips(conn, base_dir=base_dir, dry_run=args.dry_run)
+            verb = "Would remove" if args.dry_run else "Removed"
+            print(
+                f"{verb} {result.orphan_files} orphan clip(s) "
+                f"({result.orphan_bytes} bytes)"
+            )
+            if args.vacuum and not args.dry_run:
+                optimize_catalog_db(conn)
+                print(f"Optimized and vacuumed {db_path}")
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = create_parser()
     if "_ARGCOMPLETE" in os.environ:
@@ -221,6 +334,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         if args.command == "preprocess":
             run_preprocess(args)
+        elif args.command == "catalog":
+            run_catalog(args)
         else:
             run(args)
     except (OSError, ValueError, sqlite3.Error) as exc:

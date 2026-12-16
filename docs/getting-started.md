@@ -62,7 +62,7 @@ credentials and the local upload chat; they cannot be used with a multi-bot
 configuration.
 
 `preprocess` extracts clips from subtitles and local media and writes a ready
-`config.json` bundle; see [Preprocessing](preprocessing.md).
+`catalog.sqlite3` bundle; see [Preprocessing](preprocessing.md).
 
 See [Configuration](configuration.md) for all settings, search behavior,
 subtitle handling, and voice/audio sources.
@@ -87,7 +87,7 @@ preprocessing inside the container:
 
 ```bash
 docker compose run --rm app preprocess --subtitles /config/episode.ass --media /config/episode.mkv --output /config/episode
-docker compose run --rm app --config /config/episode/config.json --check
+docker compose run --rm app --config /config/episode/catalog.sqlite3 --check
 ```
 
 Next: [Configuration](configuration.md) or [Preprocessing](preprocessing.md).

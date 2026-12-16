@@ -2,15 +2,22 @@
 
 ## 环境要求与用法
 
-`preprocess` 会为每条有效字幕切出一个语音或音频文件，并生成可直接运行的配置目录。它支持同时传入一个或多个 `.srt`、`.ass` 或 `.lrc` 文件（可配合 shell glob），并将所有切片合并输出到同一份 `config.json`。需要 PATH 中有 FFmpeg；语音条模式需要 `libopus`，音频卡片模式需要 `libmp3lame`。
+`preprocess` 会为每条有效字幕切出一个语音或音频文件，并生成基于 SQLite 的语录目录（包含 `catalog.sqlite3` 以及分桶存放在 `clips/` 下的切片文件）。它支持同时传入一个或多个 `.srt`、`.ass` 或 `.lrc` 文件（可配合 shell glob），并且可以对同一个 `--output` 目录**反复执行**以增量追加新番或更新已有剧集。需要 PATH 中有 FFmpeg；语音条模式需要 `libopus`，音频卡片模式需要 `libmp3lame`。
 
-预处理完全离线：不会发送 Telegram 消息，生成的目录文件只包含语录和媒体设置（不含 token、上传聊天 ID 或 URL 前缀）。单机器人可直接配合 `BOT_TOKEN` 或 `--token` 使用该目录，也可以在多机器人服务配置中引用它。输出目录必须尚不存在或为空。
+预处理完全离线：不会发送 Telegram 消息，生成的目录文件只包含语录和媒体设置（不含 token、上传聊天 ID 或 URL 前缀）。单机器人可直接配合 `BOT_TOKEN` 或 `--token` 使用该目录，也可以在多机器人服务配置中引用它。
 
 ```bash
 # 自动匹配每集字幕同目录下的媒体，输出 .ogg 语音条
 uv run subquote-bot preprocess \
-  --subtitles episodes/*.ass \
-  --output config/series
+  --subtitles series_a/*.ass \
+  --output config/anime
+
+# 向同一目录追加另一部番剧，指定作品名并开启 4 线程并行切片
+uv run subquote-bot preprocess \
+  --subtitles series_b/*.ass \
+  --work "番剧 B" \
+  --workers 4 \
+  --output config/anime
 
 # 显式指定单个媒体文件，输出 .mp3 音频卡片
 uv run subquote-bot preprocess \
@@ -19,33 +26,34 @@ uv run subquote-bot preprocess \
   --audio-mode audio \
   --output config/episode01
 
-uv run subquote-bot --config config/series/config.json --check
+uv run subquote-bot --config config/anime/catalog.sqlite3 --check
 ```
 
-命令每处理 50 个切片会输出一次进度，完成后打印 `Wrote <config.json>`。所有切片和 `config.json` 会先写入临时目录，全部成功后才发布到输出目录，失败时不会留下残缺文件。
+命令每处理 50 个切片会输出一次进度，完成后打印 `Wrote <catalog.sqlite3>`。每个字幕文件按独立 SQLite 事务提交，批量处理数十上百部番剧时支持断点续跑；如果全新目录在尚未提交任何字幕前失败，会自动清理新建目录，不留残缺文件。
 
-## 切片的生成方式
+## 切片与目录存储方式
 
-每条有效字幕对应一个切片文件，如 `clips/000001.ogg` 或 `clips/000001.mp3`，按输入顺序编号。不同时间的相同台词会保留各自的录音。时间戳需与媒体对齐：程序直接跳到指定音轨截取对应片段，包含配乐和环境音。
+生成后的目录采用内容寻址 + 哈希分桶结构：
 
-生成的每条语录还会携带来源信息：
+```text
+config/anime/
+├── catalog.sqlite3             # sources、quotes 与 FTS5 trigram 全文索引
+└── clips/
+    ├── 00/
+    │   └── 00a1b2c3...ogg
+    └── ...
+```
 
-- `work` 与 `episode`：使用 [Guessit](https://github.com/guessit-io/guessit) 从匹配到的媒体文件名归一化得到；没有匹配媒体时回退到字幕文件名。例如 `Show.S01E02.1080p.mkv` 会得到 `work = "Show"`、`episode = "S01E02"`，`Anime - 01 [1080p].wav` 会得到 `work = "Anime"`、`episode = "E01"`。
+- 切片使用 `ffmpeg -bitexact` 确定性编码并计算 SHA-256，按哈希前两位分桶保存到 `clips/<hash[:2]>/<hash>.<ext>`（256 个子目录），避免单目录文件过多；内容相同的片段自动去重，彻底消除顺序编号覆盖问题。
+- `catalog.sqlite3` 中的每条语录都记录台词、来源信息、起止时间、相对路径、SHA-256 摘要和音频模式，同一目录可自由混合 `.ogg` 语音条、`.mp3` 音频卡片与纯文本剧集。
+- `catalog.sqlite3` 可以直接传给 `--config`（单机器人需同时提供 `BOT_TOKEN` 或 `--token`），或在 `bots.toml` 的 `[bots.<name>]` 中直接引用，无需额外套一层 `config.json`。如果单机器人需要自定义 `page_size`、`url_prefix`、`show_source_*`，可以按需手写一个小配置（`quotes_db = "catalog.sqlite3"`）；多机器人则可直接在 `bots.toml` 的机器人条目上覆盖这些选项。
+
+生成的每条语录会携带来源信息：
+
+- `work` 与 `episode`：使用 [Guessit](https://github.com/guessit-io/guessit) 从匹配到的媒体文件名归一化得到；没有匹配媒体时回退到字幕文件名。可通过 `--work NAME` 手动覆盖识别出的作品名。
 - `timestamp`：该句台词的起始时间，格式为 `HH:MM:SS`。
 
-这些字段会写入 `config.json`，仅含文本的输出也一样：
-
-```json
-{
-  "text": "Le café est ouvert.",
-  "audio": "clips/000001.ogg",
-  "work": "Show",
-  "episode": "S01E02",
-  "timestamp": "00:01:20"
-}
-```
-
-生成的来源信息默认显示在 inline 搜索结果中，最终发送的正文和消息说明默认不显示。可在目录配置中设置 `show_source_in_message = true`，以 ` · ` 分隔在台词下方追加一行斜体 HTML 署名；设置 `show_source_in_inline = false` 可隐藏在 inline 结果中的来源。纯文本始终用于搜索：
+生成的来源信息默认显示在 inline 搜索结果中，最终发送的正文和消息说明默认不显示。可在 `bots.toml`（或可选目录配置文件）中设置 `show_source_in_message = true`，以 ` · ` 分隔在台词下方追加一行斜体 HTML 署名；设置 `show_source_in_inline = false` 可隐藏在 inline 结果中的来源。纯文本始终用于搜索：
 
 ```text
 Le café est ouvert.
@@ -55,7 +63,35 @@ Show · S01E02 · 00:01:20
 
 Telegram 不支持任意字号，因此机器人使用 HTML 解析模式发送内容，只用 `<i>` 标签包裹可选的署名行。台词与来源信息共用 Telegram 的消息说明或文本长度上限；如果拼接后超长，预处理会报错。
 
-无效时间段（如时长为 0、起止倒置或起始为负）会输出警告并跳过。如果所有字幕都无效，不会创建输出目录。FFmpeg 完全取不到音频时会停止，并保留原有文件。
+无效时间段（如时长为 0、起止倒置或起始为负）会输出警告并跳过。如果所有字幕都无效，不会创建输出目录。
+
+## 增量追加与重复执行
+
+`catalog.sqlite3` 会按经过 Unicode 规范化的字幕文件名（`subtitle_name`）记录每集字幕的 SHA-256、媒体快速指纹以及预处理参数：
+
+- **字幕、媒体与参数均未变化**：即使移动了字幕所在目录，也会直接跳过该集，不调用 FFmpeg。
+- **仅修改字幕文本、ASS 样式过滤或 `--work`**（媒体、音轨和音频模式未变）：按 `(start, end)` 时间段直接复用磁盘已有切片，跳过 FFmpeg，仅在单事务内原子替换该集语录。
+- **新增剧集或新番剧**：直接追加写入 `catalog.sqlite3`，不影响已有数据；由于使用 WAL 模式，运行中的机器人无需重启即可搜到新追加的语录。
+- **`--force`**：忽略指纹缓存，强制重新切片并更新。
+- **`--workers N`**：使用 `N` 个并发线程执行 FFmpeg 切片，大幅加快多部番剧处理速度。
+
+## 管理大型目录
+
+可使用 `subquote-bot catalog` 查看统计、删除指定番剧或清理孤儿切片。`--catalog` 可直接传入目录路径、`config.json` 或 `catalog.sqlite3`：
+
+```bash
+# 按作品汇总剧集数、语录数和音频数
+uv run subquote-bot catalog stats --catalog config/anime
+
+# 删除整部作品（或用 --source "<字幕文件名>" 删除单集字幕）
+uv run subquote-bot catalog remove --catalog config/anime --work "旧番"
+
+# 预览并清理未被 quotes 引用的孤儿切片，同时压缩 FTS5 与 SQLite
+uv run subquote-bot catalog gc --catalog config/anime --dry-run
+uv run subquote-bot catalog gc --catalog config/anime --vacuum
+```
+
+更新或删除字幕来源时不会即时删除 `clips/` 下的文件，以免影响共享哈希或正在运行的机器人；需要回收磁盘空间时显式执行 `catalog gc` 即可。
 
 ## 匹配媒体文件
 
@@ -80,12 +116,13 @@ Telegram 不支持任意字号，因此机器人使用 HTML 解析模式发送�
 
 ## 本地上传与公开外链
 
-生成的配置始终使用相对于 `config.json` 的路径（如 `clips/000001.ogg`），整个输出目录可直接打包移动或挂载到容器中。只有纯文本时仍会写出包含 `text` 和来源信息的语录对象，不创建 `clips/` 目录。
+目录中始终保存相对于 `catalog.sqlite3` 的路径（如 `clips/ab/<sha256>.ogg`），整个目录可直接打包、`rsync` 同步或挂载到容器中。纯文本预处理同样写入 `catalog.sqlite3`，不创建 `clips/` 目录。
 
-本地切片启动时需要上传聊天。单机器人可在启动时通过 `--upload-chat-id` 或环境变量 `UPLOAD_CHAT_ID` 传入（优先级：`--upload-chat-id` > `UPLOAD_CHAT_ID` > 配置中的 `upload_chat_id`），也可以在配置中保存 `upload_chat_id`。多机器人服务配置中，在机器人条目上设置 `upload_chat_id`。首次启动会逐条上传切片并缓存 Telegram `file_id`；聊天要求和缓存行为见[配置](configuration.md)中的本地上传部分。
+本地切片运行时需要上传聊天。单机器人可在启动时通过 `--upload-chat-id` 或环境变量 `UPLOAD_CHAT_ID` 传入（优先级：`--upload-chat-id` > `UPLOAD_CHAT_ID` > 配置中的 `upload_chat_id`），多机器人服务配置则在机器人条目上设置 `upload_chat_id`。**机器人启动时不会全量上传切片**，而是在某条语录首次被 inline 查询抽中或搜中时按需惰性上传，并将 Telegram `file_id` 缓存在 `subquote-bot.sqlite3` 中；聊天建议和缓存行为见[配置](configuration.md)中的本地上传部分。
 
 ```bash
-uv run subquote-bot --config config/series/config.json --upload-chat-id -1001234567890
+export BOT_TOKEN='换成你的 token'
+uv run subquote-bot --config config/anime/catalog.sqlite3 --upload-chat-id -1001234567890
 ```
 
-如需自行托管切片，后续在配置中加上 `url_prefix = "https://media.example.org/episode01/"` 即可。`clips/000001.ogg` 这样的条目会解析为 `https://media.example.org/episode01/clips/000001.ogg`。将输出目录连同 `clips/` 子目录发布到该地址下，`config.json` 保留在本地即可。
+如需自行托管切片，后续在 `bots.toml` 对应机器人条目中（或在引用 `quotes_db = "catalog.sqlite3"` 的配置文件中）加上 `url_prefix = "https://media.example.org/anime/"` 即可。`clips/ab/<sha256>.ogg` 会解析为 `https://media.example.org/anime/clips/ab/<sha256>.ogg`（基于内容哈希，天然适合 CDN 长缓存）。将 `clips/` 发布到该地址下，`catalog.sqlite3` 保留在本地即可。

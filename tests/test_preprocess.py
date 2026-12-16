@@ -145,12 +145,9 @@ def test_preprocess_default_voice(
         ],
     )
     main()
-    path = output / "config.json"
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    assert raw == {"quotes_db": CATALOG_DB_FILENAME}
-    assert (output / CATALOG_DB_FILENAME).is_file()
-    assert "secret" not in path.read_text()
-    assert "-1009999999999" not in path.read_text()
+    path = output / CATALOG_DB_FILENAME
+    assert path.is_file()
+    assert not (output / "config.json").exists()
 
     catalog = load_catalog(config_path=path)
     with pytest.raises(ValueError, match="upload_chat_id"):
@@ -181,7 +178,7 @@ def test_preprocess_default_voice(
     # Moving the generated directory keeps relative paths working.
     relocated = tmp_path / "portable bundle"
     output.rename(relocated)
-    relocated_quotes = load_all_quotes(relocated / "config.json")
+    relocated_quotes = load_all_quotes(relocated / CATALOG_DB_FILENAME)
     assert relocated_quotes == [
         Quote(
             "Le café est ouvert.",
@@ -221,7 +218,7 @@ def test_preprocess_audio_mode_mp3(
         ],
     )
     main()
-    path = output / "config.json"
+    path = output / CATALOG_DB_FILENAME
     quotes = load_all_quotes(path)
     assert len(quotes) == 2
     assert isinstance(quotes[0].audio, Path)
@@ -282,11 +279,19 @@ def test_preprocess_video_second_track_and_public_urls(
     digest1 = assert_sharded_clip(quotes[1].audio, output, ".ogg")
     check_clip(quotes[1].audio, 0.8, 880)
 
-    # Hosting the clips later only requires adding url_prefix to the catalog.
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    raw["url_prefix"] = "https://example.org/series/"
-    path.write_text(json.dumps(raw), encoding="utf-8")
-    assert load_all_quotes(path) == [
+    # Hosting the clips later only requires adding a config with url_prefix
+    # (or setting url_prefix on the bot entry in bots.toml).
+    web_config = output / "config.json"
+    web_config.write_text(
+        json.dumps(
+            {
+                "quotes_db": CATALOG_DB_FILENAME,
+                "url_prefix": "https://example.org/series/",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_all_quotes(web_config) == [
         Quote(
             "Доброе утро!",
             f"https://example.org/series/clips/{digest0[:2]}/{digest0}.ogg",
@@ -315,12 +320,6 @@ def test_preprocess_deterministic_bitexact_and_incremental_updates(
     quotes_a = load_all_quotes(cfg_a)
     quotes_b = load_all_quotes(cfg_b)
     assert [q.audio_digest for q in quotes_a] == [q.audio_digest for q in quotes_b]
-
-    # User customizes config.json; incremental runs must preserve those settings.
-    raw = json.loads(cfg_a.read_text(encoding="utf-8"))
-    raw["page_size"] = 15
-    raw["show_source_in_message"] = True
-    cfg_a.write_text(json.dumps(raw, indent=2), encoding="utf-8")
 
     # Re-running on unchanged inputs skips completely without calling FFmpeg.
     extract_calls = 0
@@ -363,7 +362,7 @@ def test_preprocess_deterministic_bitexact_and_incremental_updates(
     )
     assert extract_calls == 2
 
-    # Appending another subtitle file adds to the same catalog and keeps config.json edits.
+    # Appending another subtitle file adds to the same catalog without creating config.json.
     extra = tmp_path / "extra.srt"
     extra.write_text("1\n00:00:00,200 --> 00:00:00,500\nExtra line\n", encoding="utf-8")
     preprocess(subtitles=extra, output=out_a, work="番剧B")
@@ -371,9 +370,7 @@ def test_preprocess_deterministic_bitexact_and_incremental_updates(
     assert len(final_quotes) == 3
     assert final_quotes[-1].work == "番剧B"
     assert final_quotes[-1].audio is None
-    final_raw = json.loads(cfg_a.read_text(encoding="utf-8"))
-    assert final_raw["page_size"] == 15
-    assert final_raw["show_source_in_message"] is True
+    assert not (out_a / "config.json").exists()
 
 
 def test_preprocess_rejects_legacy_non_db_output_dir(
@@ -457,10 +454,10 @@ def test_preprocess_extracts_work_episode_and_timestamp(tmp_path: Path):
     subtitle = tmp_path / "Show.S01E02.zh-Hans.forced.srt"
     subtitle.write_text("1\n00:01:02,900 --> 00:01:03,500\nA line\n", encoding="utf-8")
     output = tmp_path / "metadata"
-    config_path = preprocess(subtitles=subtitle, output=output)
-    raw = json.loads(config_path.read_text(encoding="utf-8"))
-    assert raw == {"quotes_db": CATALOG_DB_FILENAME}
-    (quote,) = load_all_quotes(config_path)
+    db_path = preprocess(subtitles=subtitle, output=output)
+    assert db_path == (output / CATALOG_DB_FILENAME).resolve()
+    assert not (output / "config.json").exists()
+    (quote,) = load_all_quotes(db_path)
     assert quote.display_text == "A line\n\nShow · S01E02 · 00:01:02"
 
 
@@ -659,9 +656,8 @@ def test_preprocess_missing_media_falls_back_to_text(
     assert "extracting text only" in caplog.text
     assert "skipping cue 1 with invalid time range" in caplog.text
     assert not (output / "clips").exists()
-    raw = json.loads((output / "config.json").read_text(encoding="utf-8"))
-    assert raw == {"quotes_db": CATALOG_DB_FILENAME}
-    assert load_all_quotes(output / "config.json") == [
+    assert not (output / "config.json").exists()
+    assert load_all_quotes(output / CATALOG_DB_FILENAME) == [
         Quote("Pure text quote", work="only", timestamp="00:00:01"),
     ]
 

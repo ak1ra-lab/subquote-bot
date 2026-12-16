@@ -34,6 +34,7 @@ MAX_TEXT_LENGTH = 4096
 MAX_AUDIO_TEXT_LENGTH = 1024
 MAX_LOCAL_AUDIO_BYTES = 50 * 1024 * 1024
 CACHE_FILENAME = "subquote-bot.sqlite3"
+CATALOG_DB_EXTENSIONS = frozenset({".sqlite", ".sqlite3", ".db"})
 AUDIO_MODE_EXTENSIONS: dict[AudioMode, str] = {"voice": ".ogg", "audio": ".mp3"}
 EXTENSION_AUDIO_MODES: dict[str, AudioMode] = {
     extension: mode for mode, extension in AUDIO_MODE_EXTENSIONS.items()
@@ -75,6 +76,10 @@ class BotSettings(BaseModel):
     token: SecretStr | None = None
     token_env: NonEmpty | None = None
     upload_chat_id: int | NonEmpty | None = None
+    url_prefix: HttpUrl | None = None
+    page_size: int | None = Field(default=None, ge=1, le=50)
+    show_source_in_message: bool | None = None
+    show_source_in_inline: bool | None = None
 
     @model_validator(mode="after")
     def _check_token_source(self) -> "BotSettings":
@@ -221,8 +226,29 @@ def _read_document(path: Path) -> object:
             )
 
 
+def _is_catalog_db_path(path: Path) -> bool:
+    return path.suffix.lower() in CATALOG_DB_EXTENSIONS
+
+
 def _load_catalog_settings(path: Path) -> CatalogSettings:
+    if _is_catalog_db_path(path):
+        return CatalogSettings(quotes_db=path.name)
     return CatalogSettings.model_validate(_read_document(path))
+
+
+def _apply_bot_overrides(
+    settings: CatalogSettings, bot: BotSettings
+) -> CatalogSettings:
+    updates: dict[str, object] = {}
+    if bot.url_prefix is not None:
+        updates["url_prefix"] = bot.url_prefix
+    if bot.page_size is not None:
+        updates["page_size"] = bot.page_size
+    if bot.show_source_in_message is not None:
+        updates["show_source_in_message"] = bot.show_source_in_message
+    if bot.show_source_in_inline is not None:
+        updates["show_source_in_inline"] = bot.show_source_in_inline
+    return settings.model_copy(update=updates) if updates else settings
 
 
 def infer_audio_mode(audio: str | Path, configured: AudioMode | None) -> AudioMode:
@@ -473,50 +499,57 @@ def load_bot_configs(
     token: str | None = None,
     require_tokens: bool = True,
 ) -> list[BotConfig]:
-    document = _read_document(config_path)
     cache_path = _cache_path(config_path)
-    if isinstance(document, dict) and "bots" in document:
-        if isinstance(document["bots"], list):
-            raise ValueError("bots must be a table keyed by bot name, e.g. [bots.name]")
-        if upload_chat_id is not None or token is not None:
-            raise ValueError(
-                "Single-bot options cannot be used with a multi-bot config"
-            )
-        service = ServiceSettings.model_validate(document)
-        bots: list[BotConfig] = []
-        for name, bot in service.bots.items():
-            catalog_path = config_path.parent / bot.catalog
-            try:
-                settings = _load_catalog_settings(catalog_path)
-                catalog = _build_catalog(
-                    settings,
-                    base=catalog_path.parent,
-                    cache_path=cache_path,
-                    upload_chat_id=bot.upload_chat_id,
-                )
-            except ValueError as exc:
-                raise ValueError(f"Bot {name}: {exc}") from exc
-            bots.append(
-                BotConfig(
-                    name=name,
-                    token=_resolve_token(name, bot, require=require_tokens),
-                    catalog=catalog,
-                )
-            )
-        seen_tokens: dict[str, str] = {}
-        for bot_config in bots:
-            resolved = bot_config.token
-            if resolved is None:
-                continue
-            if resolved in seen_tokens:
+    if _is_catalog_db_path(config_path):
+        settings = _load_catalog_settings(config_path)
+    else:
+        document = _read_document(config_path)
+        if isinstance(document, dict) and "bots" in document:
+            if isinstance(document["bots"], list):
                 raise ValueError(
-                    f"Bots {seen_tokens[resolved]} and {bot_config.name} "
-                    "use the same token"
+                    "bots must be a table keyed by bot name, e.g. [bots.name]"
                 )
-            seen_tokens[resolved] = bot_config.name
-        return bots
+            if upload_chat_id is not None or token is not None:
+                raise ValueError(
+                    "Single-bot options cannot be used with a multi-bot config"
+                )
+            service = ServiceSettings.model_validate(document)
+            bots: list[BotConfig] = []
+            for name, bot in service.bots.items():
+                catalog_path = config_path.parent / bot.catalog
+                try:
+                    bot_catalog_settings = _apply_bot_overrides(
+                        _load_catalog_settings(catalog_path), bot
+                    )
+                    catalog = _build_catalog(
+                        bot_catalog_settings,
+                        base=catalog_path.parent,
+                        cache_path=cache_path,
+                        upload_chat_id=bot.upload_chat_id,
+                    )
+                except ValueError as exc:
+                    raise ValueError(f"Bot {name}: {exc}") from exc
+                bots.append(
+                    BotConfig(
+                        name=name,
+                        token=_resolve_token(name, bot, require=require_tokens),
+                        catalog=catalog,
+                    )
+                )
+            seen_tokens: dict[str, str] = {}
+            for bot_config in bots:
+                resolved = bot_config.token
+                if resolved is None:
+                    continue
+                if resolved in seen_tokens:
+                    raise ValueError(
+                        f"Bots {seen_tokens[resolved]} and {bot_config.name} "
+                        "use the same token"
+                    )
+                seen_tokens[resolved] = bot_config.name
+            return bots
+        settings = CatalogSettings.model_validate(document)
 
-    settings = CatalogSettings.model_validate(document)
     base = config_path.parent
     name = config_path.stem
     raw_token = token if token is not None else os.getenv("BOT_TOKEN")

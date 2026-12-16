@@ -328,3 +328,89 @@ def test_service_offline_check(tmp_path, monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "alpha: Quotes: 2, audio: 0" in output
     assert "beta: Quotes: 1, audio: 0" in output
+
+
+def test_direct_catalog_sqlite_single_and_multi_bot_overrides(
+    tmp_path: Path, monkeypatch, capsys
+):
+    from contextlib import closing
+
+    from subquote_bot.config import format_quote_text, search_key
+    from subquote_bot.store import (
+        CATALOG_DB_FILENAME,
+        QuoteInput,
+        init_catalog_db,
+        open_quote_store,
+        replace_source_quotes,
+    )
+
+    anime_dir = tmp_path / "anime"
+    anime_dir.mkdir()
+    db_path = anime_dir / CATALOG_DB_FILENAME
+    with closing(init_catalog_db(db_path)) as conn:
+        replace_source_quotes(
+            conn,
+            subtitle_name="show_01.ass",
+            subtitle_sha256="s1",
+            media_name="01.mkv",
+            media_fingerprint="m1",
+            audio_track=0,
+            audio_mode="voice",
+            params_hash="p1",
+            work="Show",
+            episode="E01",
+            quotes=[
+                QuoteInput(
+                    cue_index=1,
+                    text="你好世界",
+                    work="Show",
+                    episode="E01",
+                    timestamp="00:00:01",
+                    start_ms=1000,
+                    end_ms=2000,
+                    audio_path="clips/aa/aaa.ogg",
+                    audio_digest="aaa",
+                    audio_mode="voice",
+                    search_text=search_key(
+                        format_quote_text(
+                            "你好世界", work="Show", episode="E01", timestamp="00:00:01"
+                        )
+                    ),
+                )
+            ],
+        )
+
+    # Single-bot --config pointing directly at catalog.sqlite3
+    monkeypatch.setenv("BOT_TOKEN", "direct-token")
+    (single,) = load_bot_configs(config_path=db_path)
+    assert single.token == "direct-token"
+    assert single.catalog.quotes_db == db_path.resolve()
+    assert single.catalog.cache_path == anime_dir / "subquote-bot.sqlite3"
+
+    monkeypatch.delenv("BOT_TOKEN")
+    main(["--config", str(db_path), "--check"])
+    assert "catalog: Quotes: 1, audio: 1" in capsys.readouterr().out
+
+    # Multi-bot bots.toml pointing directly at catalog.sqlite3 with per-bot overrides
+    service = tmp_path / "bots.toml"
+    service.write_text(
+        "[bots.anime]\n"
+        'catalog = "anime/catalog.sqlite3"\n'
+        'token = "anime-token"\n'
+        "page_size = 20\n"
+        "show_source_in_message = true\n"
+        "show_source_in_inline = false\n"
+        'url_prefix = "https://cdn.example.org/anime/"\n',
+        encoding="utf-8",
+    )
+    (bot,) = load_bot_configs(config_path=service)
+    assert bot.name == "anime"
+    assert bot.catalog.quotes_db == db_path.resolve()
+    assert bot.catalog.page_size == 20
+    assert bot.catalog.show_source_in_message is True
+    assert bot.catalog.show_source_in_inline is False
+    assert bot.catalog.url_prefix == "https://cdn.example.org/anime/"
+    with closing(open_quote_store(bot.catalog)) as store:
+        assert store.has_local_audio() is False
+        items, _ = store.search("你好", "", 5)
+        assert items[0].quote.audio == "https://cdn.example.org/anime/clips/aa/aaa.ogg"

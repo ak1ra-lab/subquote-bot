@@ -3,22 +3,29 @@
 ## Requirements and usage
 
 `preprocess` extracts a voice or audio clip for each valid subtitle cue and
-writes a ready-to-run catalog directory. It accepts one or more `.srt`, `.ass`,
-or `.lrc` files (shell globs work) and merges all clips into one `config.json`.
-FFmpeg must be on `PATH`; voice mode needs `libopus` and audio mode needs
-`libmp3lame`.
+populates a SQLite-backed catalog directory (`catalog.sqlite3` and sharded clip
+files under `clips/`). It accepts one or more `.srt`, `.ass`, or `.lrc` files
+(shell globs work), and you can run it repeatedly against the same `--output`
+directory to append new series or update existing episodes. FFmpeg must be on
+`PATH`; voice mode needs `libopus` and audio mode needs `libmp3lame`.
 
 Preprocessing is fully offline: it never sends Telegram messages, and generated
 catalogs contain only quote and media settings (no tokens, upload chat IDs, or
 URL prefixes). Use the catalog directly with `BOT_TOKEN` or `--token` for a
-single bot, or reference it from a multi-bot service configuration. The output
-directory must be new or empty.
+single bot, or reference it from a multi-bot service configuration.
 
 ```bash
 # Auto-match media beside each subtitle and output .ogg voice clips
 uv run subquote-bot preprocess \
-  --subtitles episodes/*.ass \
-  --output config/series
+  --subtitles series_a/*.ass \
+  --output config/anime
+
+# Append another series to the same catalog using 4 parallel FFmpeg workers
+uv run subquote-bot preprocess \
+  --subtitles series_b/*.ass \
+  --work "Series B" \
+  --workers 4 \
+  --output config/anime
 
 # Use one explicit media file and output .mp3 audio cards
 uv run subquote-bot preprocess \
@@ -27,47 +34,55 @@ uv run subquote-bot preprocess \
   --audio-mode audio \
   --output config/episode01
 
-uv run subquote-bot --config config/series/config.json --check
+uv run subquote-bot --config config/anime/catalog.sqlite3 --check
 ```
 
-The command logs progress every 50 clips and prints `Wrote <config.json>` when
-finished. Output is staged in a temporary directory and published only after
-all clips and `config.json` succeed, so a failure leaves no partial output.
+The command logs progress every 50 clips and prints `Wrote <catalog.sqlite3>`
+when finished. Each subtitle file is committed in its own SQLite transaction,
+so large multi-series runs can be resumed cleanly after an interruption. If the
+first run on a new directory fails before committing any source, the newly
+created directory is removed so no partial output is left behind.
 
-## How clips are generated
+## How clips and catalog data are stored
 
-Each valid cue creates one clip file such as `clips/000001.ogg` or
-`clips/000001.mp3`, numbered in input order. The same line at different times
-produces separate clips with their own recordings. Timestamps must align with
-the media: the program seeks directly to the requested audio track and includes
-music and ambient sound.
+Generated directories use a content-addressed layout:
 
-Each generated entry also carries source metadata:
+```text
+config/anime/
+├── catalog.sqlite3             # sources, quotes, and FTS5 trigram search index
+└── clips/
+    ├── 00/
+    │   └── 00a1b2c3...ogg
+    └── ...
+```
+
+- Clips are encoded deterministically (`ffmpeg -bitexact`), hashed with
+  SHA-256, and stored under `clips/<hash[:2]>/<hash>.<ext>` (256 buckets).
+  Identical clips are automatically deduplicated on disk and never overwritten
+  by sequential numbering shifts.
+- Each quote row in `catalog.sqlite3` stores its text, source metadata,
+  timestamp range, relative clip path, SHA-256 digest, and audio mode. A single
+  catalog can freely mix voice clips, MP3 audio clips, and text-only episodes.
+- `catalog.sqlite3` can be passed directly to `--config` (with `BOT_TOKEN` or
+  `--token` for a single bot) or referenced directly from `[bots.<name>]` in
+  `bots.toml`. If you need custom single-bot settings (`page_size`,
+  `url_prefix`, `show_source_*`), add a small `config.toml` / `config.json`
+  with `quotes_db = "catalog.sqlite3"`—or set those overrides directly on the
+  bot entry in `bots.toml`.
+
+Each generated entry carries source metadata:
 
 - `work` and `episode`: normalized from the matched media filename with
   [Guessit](https://github.com/guessit-io/guessit), falling back to the
-  subtitle filename. For example, `Show.S01E02.1080p.mkv` yields
-  `work = "Show"` and `episode = "S01E02"`; `Anime - 01 [1080p].wav` yields
-  `work = "Anime"` and `episode = "E01"`.
+  subtitle filename. Use `--work NAME` to override the detected work title.
 - `timestamp`: the cue start time, formatted as `HH:MM:SS`.
-
-The metadata is stored in `config.json`, including text-only outputs:
-
-```json
-{
-  "text": "Le café est ouvert.",
-  "audio": "clips/000001.ogg",
-  "work": "Show",
-  "episode": "S01E02",
-  "timestamp": "00:01:20"
-}
-```
 
 Generated metadata is shown in inline search results by default, while final
 sent text and captions omit it by default. Set `show_source_in_message = true`
-in the catalog to append the attribution below the quote as one compact italic
-HTML line separated by ` · `, and set `show_source_in_inline = false` to hide it
-from inline results. The plain text is always used for search:
+in `bots.toml` (or an optional catalog config file) to append the attribution
+below the quote as one compact italic HTML line separated by ` · `, and set
+`show_source_in_inline = false` to hide it from inline results. The plain text
+is always used for search:
 
 ```text
 Le café est ouvert.
@@ -82,8 +97,46 @@ the formatted result is too long.
 
 Cues with invalid time ranges, such as a zero duration, inverted start/end, or
 negative start, are skipped with a warning. If every cue is invalid, no output
-is created. If FFmpeg cannot extract audio, preprocessing stops without
-replacing existing files.
+is created.
+
+## Incremental updates and re-running
+
+`catalog.sqlite3` tracks each ingested subtitle file by its Unicode-normalized
+filename (`subtitle_name`) together with its subtitle SHA-256, a fast media
+fingerprint, and preprocessing options:
+
+- **Unchanged subtitles**: skipped immediately with zero FFmpeg calls, even if
+  the subtitle file was moved to a different parent directory.
+- **Edited subtitle text, style filters, or `--work`** (same media, track, and
+  audio mode): existing clips with unchanged `(start, end)` timestamps are
+  reused directly without re-running FFmpeg, and the source's quotes are
+  atomically replaced.
+- **New episodes or new series**: appended to `catalog.sqlite3` without
+  touching existing entries. Because the database uses WAL mode, a running bot
+  picks up newly committed quotes automatically without restarting.
+- **`--force`**: bypasses fingerprint checks and re-extracts clips.
+- **`--workers N`**: extracts clips in parallel across `N` FFmpeg workers.
+
+## Managing large catalogs
+
+Use `subquote-bot catalog` to inspect or clean up a SQLite catalog. `--catalog`
+accepts the catalog directory, its `config.json`, or `catalog.sqlite3` directly:
+
+```bash
+# Show per-work source, quote, and audio counts
+uv run subquote-bot catalog stats --catalog config/anime
+
+# Remove one work (or pass --source "<subtitle_filename>" for one subtitle)
+uv run subquote-bot catalog remove --catalog config/anime --work "Old Show"
+
+# Preview and delete unreferenced clips, then compact FTS5 + SQLite
+uv run subquote-bot catalog gc --catalog config/anime --dry-run
+uv run subquote-bot catalog gc --catalog config/anime --vacuum
+```
+
+Replacing or removing a source does not immediately delete files under `clips/`
+so shared hashes and live bots are never disrupted; run `catalog gc` whenever
+you want to reclaim disk space from orphan clips.
 
 ## Matching media files
 
@@ -122,26 +175,29 @@ styles before extraction.
 
 ## Local uploads or public URLs
 
-Generated config entries always use relative paths such as
-`clips/000001.ogg` relative to `config.json`, so the whole output directory is
-portable and can be moved or mounted into a container. Text-only outputs still
-write `config.json` with quote objects containing `text` and source metadata,
-and no `clips/` directory.
+Generated catalog entries always use relative paths such as
+`clips/ab/<sha256>.ogg` relative to `catalog.sqlite3`, so the whole output
+directory is portable and can be moved, `rsync`'d, or mounted into a container.
+Text-only runs still populate `catalog.sqlite3` without creating a `clips/`
+directory.
 
 Local clips need an upload chat at runtime. Pass it when starting a single bot
 via `--upload-chat-id` or `UPLOAD_CHAT_ID` (precedence: `--upload-chat-id` >
-`UPLOAD_CHAT_ID` > catalog `upload_chat_id`), or save `upload_chat_id` in the
-catalog. In a multi-bot service configuration, set `upload_chat_id` on the bot
-entry. The first startup uploads each clip to that chat and caches its Telegram
-`file_id`; see [Local uploads](configuration.md#local-uploads) for chat
-requirements and cache behavior.
+`UPLOAD_CHAT_ID` > catalog `upload_chat_id`), or set `upload_chat_id` on the
+bot entry in a multi-bot `bots.toml`. Startup does not upload clips upfront;
+each local clip is uploaded lazily the first time an inline query returns it
+and its Telegram `file_id` is cached in `subquote-bot.sqlite3`. See
+[Local uploads](configuration.md#local-uploads) for chat recommendations and
+cache details.
 
 ```bash
-uv run subquote-bot --config config/series/config.json --upload-chat-id -1001234567890
+export BOT_TOKEN='replace-me'
+uv run subquote-bot --config config/anime/catalog.sqlite3 --upload-chat-id -1001234567890
 ```
 
-To host clips yourself later, add `url_prefix = "https://media.example.org/episode01/"`
-to the catalog. Entries such as `clips/000001.ogg` then resolve to
-`https://media.example.org/episode01/clips/000001.ogg`. Publish the output
-directory with its `clips/` subdirectory under that URL and keep `config.json`
-local.
+To host clips yourself later, set `url_prefix = "https://media.example.org/anime/"`
+on the bot entry in `bots.toml` (or in a small catalog config referencing
+`quotes_db = "catalog.sqlite3"`). Entries such as `clips/ab/<sha256>.ogg` then
+resolve to `https://media.example.org/anime/clips/ab/<sha256>.ogg`
+(content-addressed and immutable for CDN caching). Publish `clips/` under that
+URL and keep `catalog.sqlite3` local.

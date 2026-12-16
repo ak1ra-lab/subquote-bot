@@ -10,7 +10,7 @@ User={{ _subquote_bot_user }}
 Group={{ _subquote_bot_group }}
 WorkingDirectory={{ _subquote_bot_state_root }}
 ReadWritePaths={{ _subquote_bot_state_root }}
-ExecStart={{ _subquote_bot_venv_dir }}/bin/subquote-bot run --config {{ _subquote_bot_state_root }}/bots.toml
+ExecStart={{ _subquote_bot_venv_dir }}/bin/subquote-bot run --config {{ _subquote_bot_state_root }}/bots.yaml
 Restart=on-failure
 RestartSec=5s
 

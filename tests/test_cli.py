@@ -151,3 +151,139 @@ def test_upload_chat_id_env_precedence(tmp_path, monkeypatch):
         require_tokens=False,
     )
     assert bot.catalog.upload_chat_id == "@from_config"
+
+
+def test_catalog_stats_remove_and_gc_cli(tmp_path, capsys):
+    from contextlib import closing
+
+    from subquote_bot.config import format_quote_text, search_key
+    from subquote_bot.store import (
+        CATALOG_DB_FILENAME,
+        QuoteInput,
+        init_catalog_db,
+        replace_source_quotes,
+    )
+
+    catalog_dir = tmp_path / "anime"
+    catalog_dir.mkdir()
+    clip_keep = catalog_dir / "clips" / "aa" / "keep.ogg"
+    clip_drop = catalog_dir / "clips" / "bb" / "drop.ogg"
+    clip_orphan = catalog_dir / "clips" / "cc" / "orphan.ogg"
+    for clip, data in (
+        (clip_keep, b"keep-bytes"),
+        (clip_drop, b"drop-bytes"),
+        (clip_orphan, b"orphan-bytes"),
+    ):
+        clip.parent.mkdir(parents=True, exist_ok=True)
+        clip.write_bytes(data)
+
+    db_path = catalog_dir / CATALOG_DB_FILENAME
+    with closing(init_catalog_db(db_path)) as conn:
+        replace_source_quotes(
+            conn,
+            subtitle_name="alpha_01.ass",
+            subtitle_sha256="s1",
+            media_name="01.mkv",
+            media_fingerprint="m1",
+            audio_track=0,
+            audio_mode="voice",
+            params_hash="p1",
+            work="Alpha",
+            episode="E01",
+            quotes=[
+                QuoteInput(
+                    cue_index=1,
+                    text="Keep line",
+                    work="Alpha",
+                    episode="E01",
+                    timestamp="00:00:01",
+                    start_ms=1000,
+                    end_ms=2000,
+                    audio_path="clips/aa/keep.ogg",
+                    audio_digest="keep",
+                    audio_mode="voice",
+                    search_text=search_key(
+                        format_quote_text(
+                            "Keep line",
+                            work="Alpha",
+                            episode="E01",
+                            timestamp="00:00:01",
+                        )
+                    ),
+                )
+            ],
+        )
+        replace_source_quotes(
+            conn,
+            subtitle_name="beta_01.ass",
+            subtitle_sha256="s2",
+            media_name="01.mkv",
+            media_fingerprint="m2",
+            audio_track=0,
+            audio_mode="voice",
+            params_hash="p2",
+            work="Beta",
+            episode="E01",
+            quotes=[
+                QuoteInput(
+                    cue_index=1,
+                    text="Drop line",
+                    work="Beta",
+                    episode="E01",
+                    timestamp="00:00:01",
+                    start_ms=1000,
+                    end_ms=2000,
+                    audio_path="clips/bb/drop.ogg",
+                    audio_digest="drop",
+                    audio_mode="voice",
+                    search_text=search_key(
+                        format_quote_text(
+                            "Drop line",
+                            work="Beta",
+                            episode="E01",
+                            timestamp="00:00:01",
+                        )
+                    ),
+                )
+            ],
+        )
+
+    config_file = catalog_dir / "config.json"
+    config_file.write_text(
+        json.dumps({"quotes_db": CATALOG_DB_FILENAME}), encoding="utf-8"
+    )
+
+    # stats accepts catalog directory, config file, or sqlite DB path
+    main(["catalog", "stats", "--catalog", str(catalog_dir)])
+    out = capsys.readouterr().out
+    assert "Total: 2 sources, 2 quotes, 2 audio" in out
+    assert "Alpha: 1 sources, 1 quotes, 1 audio" in out
+    assert "Beta: 1 sources, 1 quotes, 1 audio" in out
+
+    # remove via config.json path
+    main(["catalog", "remove", "--catalog", str(config_file), "--work", "Beta"])
+    out = capsys.readouterr().out
+    assert "Removed 1 sources and 1 quotes" in out
+    assert "catalog gc" in out
+
+    # gc --dry-run reports both pre-existing orphan and newly unreferenced clip
+    main(["catalog", "gc", "--catalog", str(db_path), "--dry-run"])
+    out = capsys.readouterr().out
+    assert "Would remove 2 orphan clip(s)" in out
+    assert clip_drop.is_file()
+    assert clip_orphan.is_file()
+
+    # real gc + --vacuum deletes orphans and empty buckets while keeping referenced clip
+    main(["catalog", "gc", "--catalog", str(catalog_dir), "--vacuum"])
+    out = capsys.readouterr().out
+    assert "Removed 2 orphan clip(s)" in out
+    assert "Optimized and vacuumed" in out
+    assert clip_keep.is_file()
+    assert not clip_drop.exists()
+    assert not clip_orphan.exists()
+    assert not (catalog_dir / "clips" / "bb").exists()
+    assert not (catalog_dir / "clips" / "cc").exists()
+
+    # remove missing work prints cleanly
+    main(["catalog", "remove", "--catalog", str(catalog_dir), "--work", "Missing"])
+    assert "No matching sources found" in capsys.readouterr().out
