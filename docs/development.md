@@ -48,6 +48,4 @@ with:
 ```bash
 just docs-serve
 just docs-build
-just deploy         # full Ansible deployment (requires ansible/inventory.yml)
-just sync-catalog   # sync only bot catalogs/clips via Ansible --tags catalog
 ```

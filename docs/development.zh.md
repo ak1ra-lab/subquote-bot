@@ -40,6 +40,4 @@ just sync-catalog   # 仅通过 Ansible --tags catalog 同步语录库与切片
 ```bash
 just docs-serve
 just docs-build
-just deploy         # 通过 Ansible 完整部署（需要 ansible/inventory.yml）
-just sync-catalog   # 仅通过 Ansible --tags catalog 同步语录库与切片
 ```

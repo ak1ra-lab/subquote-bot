@@ -2,6 +2,7 @@
 # Tags:
 #   - catalog: Sync bot catalogs and clips, validate offline, and restart if changed
 #              (skips package build/install, user/group setup, and unit rendering).
+# Bots run under one subquote-bot.service process.
 - name: "Deploy subquote-bot"
   hosts: '{{ subquote_bot_hosts | default("subquote_bot") }}'
   gather_facts: true
