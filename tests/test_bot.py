@@ -420,3 +420,359 @@ def test_run_bots_starts_and_stops_all_applications(monkeypatch):
         "a:shutdown",
         "a:post-shutdown",
     ]
+
+
+def test_lazy_upload_skips_startup_and_deduplicates_concurrent_queries(
+    tmp_path: Path, monkeypatch
+):
+    clip_a = tmp_path / "a.ogg"
+    clip_b = tmp_path / "b.ogg"
+    clip_a.write_bytes(b"voice-a")
+    clip_b.write_bytes(b"voice-b")
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f"""
+        upload_chat_id = 42
+        quotes = [
+            {{text = "魔法 A", audio = "{clip_a}"}},
+            {{text = "其他 B", audio = "{clip_b}"}},
+        ]
+        """,
+        encoding="utf-8",
+    )
+    config = BotConfig("test", "123:test", load_catalog(config_path=path))
+    uploads: list[bytes] = []
+    answers: list[dict] = []
+    upload_started = asyncio.Event()
+    release_upload = asyncio.Event()
+
+    async def request(self, url, request_data, **kwargs):
+        match url.split("/")[-1]:
+            case "getMe":
+                result = {
+                    "id": 123,
+                    "first_name": "Bot",
+                    "username": "test_bot",
+                    "is_bot": True,
+                    "supports_inline_queries": True,
+                }
+            case "sendVoice":
+                uploads.append(request_data.multipart_data["voice"][1])
+                upload_started.set()
+                await release_upload.wait()
+                result = {
+                    "message_id": 1,
+                    "date": 1,
+                    "chat": {"id": 42, "type": "private"},
+                    "voice": {
+                        "file_id": "voice-a-id",
+                        "file_unique_id": "vid-a",
+                        "duration": 1,
+                    },
+                }
+            case "answerInlineQuery":
+                answers.append(request_data.parameters)
+                result = True
+            case _:
+                raise AssertionError(url)
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    monkeypatch.setattr(HTTPXRequest, "do_request", request)
+
+    async def scenario():
+        async with build_application(config) as app:
+            assert app.post_init and app.post_shutdown
+            await app.post_init(app)
+            # Zero uploads happen on startup.
+            assert uploads == []
+
+            def make_update(query_id: str) -> Update:
+                return Update.de_json(
+                    {
+                        "update_id": 1,
+                        "inline_query": {
+                            "id": query_id,
+                            "from": {"id": 12, "first_name": "User", "is_bot": False},
+                            "query": "魔法",
+                            "offset": "",
+                        },
+                    },
+                    app.bot,
+                )
+
+            task1 = asyncio.create_task(app.process_update(make_update("q1")))
+            await upload_started.wait()
+            task2 = asyncio.create_task(app.process_update(make_update("q2")))
+            await asyncio.sleep(0.02)
+            release_upload.set()
+            await asyncio.gather(task1, task2)
+            await app.post_shutdown(app)
+
+    asyncio.run(scenario())
+    # Single-flight uploaded clip A only once; unmatched clip B was never uploaded.
+    assert uploads == [b"voice-a"]
+    assert len(answers) == 2
+    for answer in answers:
+        assert [item["voice_file_id"] for item in answer["results"]] == ["voice-a-id"]
+
+
+def test_lazy_upload_flood_wait_degradation_policy_a(tmp_path: Path, monkeypatch):
+    clip_ok = tmp_path / "ok.ogg"
+    clip_rl = tmp_path / "rl.ogg"
+    clip_ok.write_bytes(b"ok-voice")
+    clip_rl.write_bytes(b"rl-voice")
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f"""
+        upload_chat_id = 42
+        quotes = [
+            {{text = "共同 1", audio = "{clip_ok}"}},
+            {{text = "共同 2", audio = "{clip_rl}"}},
+        ]
+        """,
+        encoding="utf-8",
+    )
+    config = BotConfig("test", "123:test", load_catalog(config_path=path))
+    answers: list[dict] = []
+    short_retry_done = False
+    slept: list[float] = []
+    clock = [100.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    async def fast_sleep(seconds: float) -> None:
+        slept.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr("subquote_bot.audio.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("subquote_bot.audio.asyncio.sleep", fast_sleep)
+
+    async def request(self, url, request_data, **kwargs):
+        nonlocal short_retry_done
+        match url.split("/")[-1]:
+            case "getMe":
+                return 200, json.dumps(
+                    {
+                        "ok": True,
+                        "result": {
+                            "id": 123,
+                            "first_name": "Bot",
+                            "username": "test_bot",
+                            "is_bot": True,
+                            "supports_inline_queries": True,
+                        },
+                    }
+                ).encode()
+            case "sendVoice":
+                payload = request_data.multipart_data["voice"][1]
+                if payload == b"ok-voice":
+                    if not short_retry_done:
+                        short_retry_done = True
+                        return 429, json.dumps(
+                            {
+                                "ok": False,
+                                "error_code": 429,
+                                "description": "Too Many Requests: retry after 1",
+                                "parameters": {"retry_after": 1},
+                            }
+                        ).encode()
+                    return 200, json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "message_id": 1,
+                                "date": 1,
+                                "chat": {"id": 42, "type": "private"},
+                                "voice": {
+                                    "file_id": "ok-file-id",
+                                    "file_unique_id": "u1",
+                                    "duration": 1,
+                                },
+                            },
+                        }
+                    ).encode()
+                return 429, json.dumps(
+                    {
+                        "ok": False,
+                        "error_code": 429,
+                        "description": "Too Many Requests: retry after 30",
+                        "parameters": {"retry_after": 30},
+                    }
+                ).encode()
+            case "answerInlineQuery":
+                answers.append(request_data.parameters)
+                return 200, json.dumps({"ok": True, "result": True}).encode()
+            case _:
+                raise AssertionError(url)
+
+    monkeypatch.setattr(HTTPXRequest, "do_request", request)
+
+    async def scenario():
+        async with build_application(config) as app:
+            assert app.post_init and app.post_shutdown
+            await app.post_init(app)
+
+            def make_update(uid: int, qid: str, text: str) -> Update:
+                return Update.de_json(
+                    {
+                        "update_id": uid,
+                        "inline_query": {
+                            "id": qid,
+                            "from": {"id": 12, "first_name": "User", "is_bot": False},
+                            "query": text,
+                            "offset": "",
+                        },
+                    },
+                    app.bot,
+                )
+
+            # Query 1: short RetryAfter(1) retries within budget and succeeds.
+            await app.process_update(make_update(1, "q1", "共同 1"))
+
+            # Query 2: matches both clips -> clip_ok is cached, clip_rl hits 30s
+            # RetryAfter -> Policy A returns only the ready audio result.
+            await app.process_update(make_update(2, "q2", "共同"))
+
+            # Query 3: matches only clip_rl while flood wait is active -> 0 audio ready
+            # -> Policy A falls back to text-only InlineQueryResultArticle.
+            await app.process_update(make_update(3, "q3", "共同 2"))
+            await app.post_shutdown(app)
+
+    asyncio.run(scenario())
+    assert slept == [1.0]
+    assert len(answers) == 3
+
+    assert [r["voice_file_id"] for r in answers[0]["results"]] == ["ok-file-id"]
+
+    assert len(answers[1]["results"]) == 1
+    assert answers[1]["results"][0]["type"] == "voice"
+    assert answers[1]["results"][0]["voice_file_id"] == "ok-file-id"
+
+    assert len(answers[2]["results"]) == 1
+    assert answers[2]["results"][0]["type"] == "article"
+    assert answers[2]["results"][0]["input_message_content"]["message_text"] == "共同 2"
+
+
+def test_sqlite_catalog_lazy_upload_round_trip(tmp_path: Path, monkeypatch):
+    from contextlib import closing
+
+    from subquote_bot.config import format_quote_text, search_key
+    from subquote_bot.store import (
+        CATALOG_DB_FILENAME,
+        QuoteInput,
+        init_catalog_db,
+        replace_source_quotes,
+    )
+
+    clip_rel = "clips/aa/aabbcc.ogg"
+    clip_file = tmp_path / clip_rel
+    clip_file.parent.mkdir(parents=True)
+    clip_file.write_bytes(b"db-voice-bytes")
+
+    db_path = tmp_path / CATALOG_DB_FILENAME
+    with closing(init_catalog_db(db_path)) as conn:
+        replace_source_quotes(
+            conn,
+            subtitle_name="frieren_ep01.ass",
+            subtitle_sha256="sub",
+            media_name="ep01.mkv",
+            media_fingerprint="fp",
+            audio_track=0,
+            audio_mode="voice",
+            params_hash="p",
+            work="芙莉莲",
+            episode="E01",
+            quotes=[
+                QuoteInput(
+                    cue_index=1,
+                    text="收集魔法很有趣",
+                    work="芙莉莲",
+                    episode="E01",
+                    timestamp="00:01:00",
+                    start_ms=60000,
+                    end_ms=62000,
+                    audio_path=clip_rel,
+                    audio_digest="aabbcc",
+                    audio_mode="voice",
+                    search_text=search_key(
+                        format_quote_text(
+                            "收集魔法很有趣",
+                            work="芙莉莲",
+                            episode="E01",
+                            timestamp="00:01:00",
+                        )
+                    ),
+                )
+            ],
+        )
+
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps({"quotes_db": CATALOG_DB_FILENAME, "upload_chat_id": 99}),
+        encoding="utf-8",
+    )
+    config = BotConfig("anime", "123:test", load_catalog(config_path=config_path))
+    uploads: list[bytes] = []
+    answers: list[dict] = []
+
+    async def request(self, url, request_data, **kwargs):
+        match url.split("/")[-1]:
+            case "getMe":
+                result = {
+                    "id": 123,
+                    "first_name": "Bot",
+                    "username": "anime_bot",
+                    "is_bot": True,
+                    "supports_inline_queries": True,
+                }
+            case "sendVoice":
+                uploads.append(request_data.multipart_data["voice"][1])
+                result = {
+                    "message_id": 1,
+                    "date": 1,
+                    "chat": {"id": 99, "type": "private"},
+                    "voice": {
+                        "file_id": "db-voice-file-id",
+                        "file_unique_id": "u-db",
+                        "duration": 2,
+                    },
+                }
+            case "answerInlineQuery":
+                answers.append(request_data.parameters)
+                result = True
+            case _:
+                raise AssertionError(url)
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    monkeypatch.setattr(HTTPXRequest, "do_request", request)
+
+    async def scenario():
+        async with build_application(config) as app:
+            assert app.post_init and app.post_shutdown
+            await app.post_init(app)
+            assert uploads == []
+
+            update = Update.de_json(
+                {
+                    "update_id": 1,
+                    "inline_query": {
+                        "id": "q-db-1",
+                        "from": {"id": 12, "first_name": "User", "is_bot": False},
+                        "query": "芙莉莲 魔法",
+                        "offset": "",
+                    },
+                },
+                app.bot,
+            )
+            await app.process_update(update)
+            # Even if clip is removed later, cache hit by audio_digest succeeds without disk I/O!
+            clip_file.unlink()
+            await app.process_update(update)
+            await app.post_shutdown(app)
+
+    asyncio.run(scenario())
+    assert uploads == [b"db-voice-bytes"]
+    assert len(answers) == 2
+    assert answers[0]["results"][0]["voice_file_id"] == "db-voice-file-id"
+    assert answers[1]["results"][0]["voice_file_id"] == "db-voice-file-id"

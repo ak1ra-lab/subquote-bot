@@ -1,13 +1,13 @@
 """Telegram inline query handling."""
 
+from __future__ import annotations
+
 import asyncio
 import logging
-import random
 import signal
-from collections.abc import Sequence
-from itertools import islice
+from collections.abc import Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
-from unicodedata import normalize
 
 from telegram import (
     InlineQueryResult,
@@ -23,10 +23,20 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import Application, ContextTypes, InlineQueryHandler
 
-from subquote_bot.audio import prepare_audio
-from subquote_bot.config import BotConfig, CatalogConfig, Quote
+from subquote_bot.audio import AudioUploader
+from subquote_bot.config import BotConfig, CatalogConfig, Quote, search_key
+from subquote_bot.store import IndexedQuote, QuoteStore, open_quote_store
 
 logger = logging.getLogger(__name__)
+
+__all__ = [
+    "Catalog",
+    "build_application",
+    "handle_error",
+    "make_result",
+    "run_bots",
+    "search_key",
+]
 
 
 def _truncate(text: str, limit: int = 64) -> str:
@@ -45,14 +55,15 @@ def _inline_title(quote: Quote, source: str | None) -> str:
 def make_result(
     quote: Quote,
     result_id: str,
-    file_ids: dict[Quote, str],
+    file_ids: Mapping[Quote, str],
     *,
     show_source_in_message: bool = False,
     show_source_in_inline: bool = True,
+    force_text: bool = False,
 ) -> InlineQueryResult:
     text = quote.html_text(include_source=show_source_in_message)
     source = quote.source_text if show_source_in_inline and quote.source_text else None
-    if isinstance(quote.audio, Path):
+    if not force_text and isinstance(quote.audio, Path):
         if quote.audio_mode == "audio":
             return InlineQueryResultCachedAudio(
                 id=result_id,
@@ -67,7 +78,7 @@ def make_result(
             caption=text,
             parse_mode=ParseMode.HTML,
         )
-    if quote.audio:
+    if not force_text and isinstance(quote.audio, str) and quote.audio:
         if quote.audio_mode == "audio":
             return InlineQueryResultAudio(
                 id=result_id,
@@ -92,51 +103,86 @@ def make_result(
     )
 
 
-def search_key(text: str) -> str:
-    return normalize("NFC", text.casefold())
-
-
 class Catalog:
-    def __init__(self, config: CatalogConfig, file_ids: dict[Quote, str]) -> None:
+    def __init__(
+        self,
+        config: CatalogConfig,
+        file_ids: Mapping[Quote, str] | None = None,
+        *,
+        store: QuoteStore | None = None,
+        uploader: AudioUploader | None = None,
+    ) -> None:
         self.page_size = config.page_size
-        self.entries = [
-            (
-                search_key(quote.display_text),
+        self._show_source_in_message = config.show_source_in_message
+        self._show_source_in_inline = config.show_source_in_inline
+        self._static_file_ids = dict(file_ids or {})
+        self._owns_store = store is None
+        self.store = store if store is not None else open_quote_store(config)
+        self._uploader = uploader
+
+    def close(self) -> None:
+        if self._owns_store:
+            self.store.close()
+
+    def _build_page_results(
+        self, items: Sequence[IndexedQuote], file_ids: Mapping[Quote, str]
+    ) -> list[InlineQueryResult]:
+        results: list[InlineQueryResult] = []
+        for item in items:
+            if isinstance(item.quote.audio, Path) and item.quote not in file_ids:
+                continue
+            results.append(
                 make_result(
-                    quote,
-                    str(index),
+                    item.quote,
+                    item.id,
                     file_ids,
-                    show_source_in_message=config.show_source_in_message,
-                    show_source_in_inline=config.show_source_in_inline,
-                ),
+                    show_source_in_message=self._show_source_in_message,
+                    show_source_in_inline=self._show_source_in_inline,
+                )
             )
-            for index, quote in enumerate(config.quotes)
-        ]
+        # Policy A fallback: if every item on this page was an uncached local clip
+        # that could not be uploaded in time, fall back to text articles instead of
+        # returning an empty inline result set.
+        if not results and items:
+            results = [
+                make_result(
+                    item.quote,
+                    item.id,
+                    file_ids,
+                    show_source_in_message=self._show_source_in_message,
+                    show_source_in_inline=self._show_source_in_inline,
+                    force_text=True,
+                )
+                for item in items
+            ]
+        return results
 
     def search(
         self, query: str, offset: str = ""
     ) -> tuple[list[InlineQueryResult], str]:
         """Random results fit on one page. Search results keep their original order."""
-        terms = search_key(query).split()
-        if not terms:
-            sample = random.sample(self.entries, min(self.page_size, len(self.entries)))
-            return [result for _, result in sample], ""
-
-        start = int(offset) if offset.isdecimal() and len(offset) <= 16 else 0
-        stop = start + self.page_size
-        matches = (
-            result
-            for text, result in self.entries
-            if all(term in text for term in terms)
-        )
-        page = list(islice(matches, start, stop + 1))
-        return page[: self.page_size], str(stop) if len(page) > self.page_size else ""
+        items, next_offset = self.store.search(query, offset, self.page_size)
+        return self._build_page_results(items, self._static_file_ids), next_offset
 
     async def answer(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.inline_query
         if query is None:
             return
-        results, next_offset = self.search(query.query, query.offset)
+        items, next_offset = await asyncio.to_thread(
+            self.store.search, query.query, query.offset, self.page_size
+        )
+        file_ids: Mapping[Quote, str] = self._static_file_ids
+        if self._uploader is not None and any(
+            isinstance(item.quote.audio, Path)
+            and item.quote not in self._static_file_ids
+            for item in items
+        ):
+            uploaded = await self._uploader.resolve_many([item.quote for item in items])
+            if self._static_file_ids:
+                file_ids = {**self._static_file_ids, **uploaded}
+            else:
+                file_ids = uploaded
+        results = self._build_page_results(items, file_ids)
         try:
             await query.answer(
                 results, next_offset=next_offset, cache_time=0, is_personal=True
@@ -162,10 +208,6 @@ def build_application(config: BotConfig) -> Application:
             "Provide a bot token via --token, BOT_TOKEN or the bot configuration"
         )
     catalog_config = config.catalog
-    from contextlib import closing
-
-    from subquote_bot.store import open_quote_store
-
     with closing(open_quote_store(catalog_config)) as store:
         has_local_audio = store.has_local_audio()
     if not catalog_config.upload_chat_id and has_local_audio:
@@ -173,17 +215,42 @@ def build_application(config: BotConfig) -> Application:
             "Local audio requires --upload-chat-id, UPLOAD_CHAT_ID or the upload_chat_id setting"
         )
 
+    active_store: QuoteStore | None = None
+    active_uploader: AudioUploader | None = None
+
     async def initialize(app: Application) -> None:
+        nonlocal active_store, active_uploader
         if not app.bot.supports_inline_queries:
             raise ValueError("Enable inline mode with /setinline in @BotFather first")
-        catalog = Catalog(catalog_config, await prepare_audio(app.bot, catalog_config))
+        active_store = open_quote_store(catalog_config)
+        active_uploader = AudioUploader(app.bot, catalog_config)
+        catalog = Catalog(
+            catalog_config,
+            store=active_store,
+            uploader=active_uploader,
+        )
         app.add_handler(InlineQueryHandler(catalog.answer))
         print(
-            f"@{app.bot.username} ready with {len(catalog_config.quotes)} quotes",
+            f"@{app.bot.username} ready with {active_store.count()} quotes",
             flush=True,
         )
 
-    app = Application.builder().token(config.token).post_init(initialize).build()
+    async def shutdown(app: Application) -> None:
+        nonlocal active_store, active_uploader
+        if active_uploader is not None:
+            active_uploader.close()
+            active_uploader = None
+        if active_store is not None:
+            active_store.close()
+            active_store = None
+
+    app = (
+        Application.builder()
+        .token(config.token)
+        .post_init(initialize)
+        .post_shutdown(shutdown)
+        .build()
+    )
     app.add_error_handler(handle_error)
     return app
 
