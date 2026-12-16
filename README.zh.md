@@ -8,7 +8,7 @@
 
 在 Telegram 任意聊天的输入框里输入 `@你的机器人用户名` 再打一个空格，即可随机抽取一组语录；继续输入关键词可筛选，点选一条即可发送文字或音频。
 
-- 支持 UTF-8 文本文件以及 TOML / YAML / JSON 语录配置。
+- 支持 UTF-8 文本、SRT / ASS / LRC 字幕与歌词（默认自动检测编码并支持 ASS 样式过滤），以及 TOML / YAML / JSON 语录配置。
 - 搜索支持 Unicode 大小写折叠与 NFC 规范化，多关键词须全部匹配并分页显示。
 - 支持公开 MP3 链接，以及本地 MP3 上传并缓存 Telegram `file_id`。
 - 支持 `--check` 离线校验，可本地运行或通过 Docker Compose 部署。

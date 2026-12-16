@@ -2,6 +2,7 @@
 
 import json
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated
@@ -10,7 +11,11 @@ from urllib.parse import unquote, urlsplit
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, StringConstraints
 
+from subquote_bot.subtitles import read_cues
+
 NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+MAX_TEXT_LENGTH = 4096
+MAX_AUDIO_TEXT_LENGTH = 1024
 
 
 class Entry(BaseModel):
@@ -25,6 +30,10 @@ class Settings(BaseModel):
 
     token: SecretStr | None = None
     quotes_file: NonEmpty | None = None
+    subtitles: list[NonEmpty] = Field(default_factory=list)
+    subtitle_encoding: NonEmpty | None = None
+    include_styles: list[NonEmpty] = Field(default_factory=list)
+    exclude_styles: list[NonEmpty] = Field(default_factory=list)
     quotes: list[NonEmpty | Entry] = Field(default_factory=list)
     url_prefix: HttpUrl | None = None
     upload_chat_id: int | NonEmpty | None = None
@@ -112,43 +121,99 @@ def make_quote(entry: str | Entry, settings: Settings) -> Quote:
     return Quote(title, audio)
 
 
+def _read_text_quotes(path: Path) -> list[Quote]:
+    quotes: list[Quote] = []
+    with path.open(encoding="utf-8-sig") as lines:
+        for number, line in enumerate(lines, 1):
+            text = line.strip()
+            if not text:
+                continue
+            if len(text) > MAX_TEXT_LENGTH:
+                raise ValueError(
+                    f"{path}:{number} quote exceeds {MAX_TEXT_LENGTH} characters"
+                )
+            quotes.append(Quote(text))
+    return quotes
+
+
+def _read_subtitle_quotes(
+    paths: Sequence[Path],
+    encoding: str | None,
+    *,
+    include_styles: Sequence[str] | None,
+    exclude_styles: Sequence[str] | None,
+) -> list[Quote]:
+    quotes: list[Quote] = []
+    for path in paths:
+        cues = read_cues(
+            path,
+            encoding,
+            include_styles=include_styles,
+            exclude_styles=exclude_styles,
+        )
+        for index, cue in enumerate(cues, 1):
+            if len(cue.text) > MAX_TEXT_LENGTH:
+                raise ValueError(
+                    f"{path}: cue {index} exceeds {MAX_TEXT_LENGTH} characters"
+                )
+            quotes.append(Quote(cue.text))
+    return quotes
+
+
 def load_config(
     *,
     config_path: Path | None = None,
     quotes_file: Path | None = None,
+    subtitles: list[Path] | None = None,
+    subtitle_encoding: str | None = None,
+    include_styles: Sequence[str] | None = None,
+    exclude_styles: Sequence[str] | None = None,
     upload_chat_id: str | None = None,
     token: str | None = None,
 ) -> Config:
     settings = read_settings(config_path) if config_path else Settings()
     base = config_path.parent if config_path else Path.cwd()
-    if settings.quotes_file:
+    if quotes_file is None and settings.quotes_file:
         quotes_file = base / settings.quotes_file
     if not token and settings.token:
         token = settings.token.get_secret_value()
 
-    quotes: list[Quote] = []
-    if quotes_file:
-        with quotes_file.open(encoding="utf-8-sig") as lines:
-            for number, line in enumerate(lines, 1):
-                if text := line.strip():
-                    if len(text) > 4096:
-                        raise ValueError(
-                            f"{quotes_file}:{number} quote exceeds 4096 characters"
-                        )
-                    quotes.append(Quote(text))
+    quotes = _read_text_quotes(quotes_file) if quotes_file else []
+    encoding = subtitle_encoding or settings.subtitle_encoding
+    resolved_include = (
+        include_styles if include_styles is not None else settings.include_styles
+    )
+    resolved_exclude = (
+        exclude_styles if exclude_styles is not None else settings.exclude_styles
+    )
+    subtitle_paths = (
+        subtitles
+        if subtitles is not None
+        else [base / name for name in settings.subtitles]
+    )
+    quotes.extend(
+        _read_subtitle_quotes(
+            subtitle_paths,
+            encoding,
+            include_styles=resolved_include,
+            exclude_styles=resolved_exclude,
+        )
+    )
 
     for index, entry in enumerate(settings.quotes):
         try:
             quote = make_quote(entry, settings)
         except ValueError as exc:
             raise ValueError(f"quotes[{index}]: {exc}") from exc
-        limit = 1024 if quote.audio else 4096
+        limit = MAX_AUDIO_TEXT_LENGTH if quote.audio else MAX_TEXT_LENGTH
         if len(quote.text) > limit:
             raise ValueError(f"quotes[{index}] quote exceeds {limit} characters")
         quotes.append(quote)
 
     if not quotes:
-        raise ValueError("No quotes found. Provide a nonempty text file or quotes list")
+        raise ValueError(
+            "No quotes found. Provide a nonempty text file, subtitle files or quotes list"
+        )
     return Config(
         quotes=tuple(dict.fromkeys(quotes)),
         token=token.strip() if token else None,

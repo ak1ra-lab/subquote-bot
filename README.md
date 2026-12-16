@@ -8,7 +8,7 @@ English | [简体中文](README.zh.md)
 
 Type `@your_bot` and a space in any Telegram chat to sample a random set of quotes. Add keywords to filter, then pick a result to send text or audio.
 
-- Load UTF-8 text files or TOML, YAML, and JSON quote catalogs.
+- Load UTF-8 text files, SRT/ASS/LRC subtitles and lyrics (with automatic encoding detection and ASS style filtering), or TOML, YAML, and JSON quote catalogs.
 - Search Unicode text with case folding and NFC normalization; multi-term queries require all terms and paginate results.
 - Send remote MP3 audio URLs or local MP3 files cached by Telegram `file_id`.
 - Validate catalogs offline with `--check` and run locally or with Docker Compose.

@@ -46,7 +46,31 @@ def create_parser() -> argparse.ArgumentParser:
         "--quotes", type=Path, help="UTF-8 text file with one quote per line"
     )
     source.add_argument(
+        "--subtitles",
+        nargs="+",
+        type=Path,
+        help="One or more SRT, ASS or LRC files",
+    )
+    source.add_argument(
         "--config", type=Path, help="TOML, YAML or JSON configuration file"
+    )
+    run.add_argument(
+        "--subtitle-encoding",
+        help="Override subtitle encoding (default: auto-detect)",
+    )
+    run.add_argument(
+        "--include-style",
+        action="extend",
+        nargs="+",
+        metavar="PATTERN",
+        help="Only keep ASS cues matching style PATTERN (case-insensitive glob)",
+    )
+    run.add_argument(
+        "--exclude-style",
+        action="extend",
+        nargs="+",
+        metavar="PATTERN",
+        help="Skip ASS cues matching style PATTERN (case-insensitive glob)",
     )
     run.add_argument("--upload-chat-id", help="Override the upload chat for local MP3s")
     run.add_argument(
@@ -65,6 +89,10 @@ def run(args: argparse.Namespace) -> None:
     config = load_config(
         config_path=args.config,
         quotes_file=args.quotes,
+        subtitles=args.subtitles,
+        subtitle_encoding=args.subtitle_encoding,
+        include_styles=args.include_style,
+        exclude_styles=args.exclude_style,
         upload_chat_id=args.upload_chat_id,
         token=args.token,
     )
