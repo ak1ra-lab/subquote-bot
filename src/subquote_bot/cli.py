@@ -10,8 +10,10 @@ import os
 import sqlite3
 import sys
 from collections.abc import Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unicodedata import normalize
 
 from subquote_bot import __version__
 
@@ -278,8 +280,6 @@ def run(args: argparse.Namespace) -> None:
         require_tokens=not args.check,
     )
     if args.check:
-        from contextlib import closing
-
         from subquote_bot.store import open_quote_store
 
         for config in configs:
@@ -439,9 +439,7 @@ def _source_payload(
     return payload
 
 
-def _export_payload(sources: Sequence[ExportSource]) -> dict[str, object]:
-    from subquote_bot.store import CATALOG_SCHEMA_VERSION
-
+def _export_totals(sources: Sequence[ExportSource]) -> tuple[int, int]:
     total_quotes = sum(len(source.quotes) for source in sources)
     total_audio = sum(
         1
@@ -449,6 +447,13 @@ def _export_payload(sources: Sequence[ExportSource]) -> dict[str, object]:
         for quote in source.quotes
         if quote.audio_path is not None
     )
+    return total_quotes, total_audio
+
+
+def _export_payload(sources: Sequence[ExportSource]) -> dict[str, object]:
+    from subquote_bot.store import CATALOG_SCHEMA_VERSION
+
+    total_quotes, total_audio = _export_totals(sources)
     return {
         "schema_version": CATALOG_SCHEMA_VERSION,
         "totals": {
@@ -474,13 +479,7 @@ def _export_jsonl(sources: Sequence[ExportSource]) -> str:
 
 
 def _format_export_txt(sources: Sequence[ExportSource]) -> str:
-    total_quotes = sum(len(source.quotes) for source in sources)
-    total_audio = sum(
-        1
-        for source in sources
-        for quote in source.quotes
-        if quote.audio_path is not None
-    )
+    total_quotes, total_audio = _export_totals(sources)
     lines = [
         f"Total: {len(sources)} sources, {total_quotes} quotes, {total_audio} audio"
     ]
@@ -521,12 +520,12 @@ def _format_export_txt(sources: Sequence[ExportSource]) -> str:
 
 
 def run_catalog(args: argparse.Namespace) -> None:
-    from contextlib import closing
-
     from subquote_bot.store import (
+        connect_catalog_db,
         export_catalog_sources,
         gc_catalog_clips,
         init_catalog_db,
+        inspect_catalog_db,
         list_source_summaries,
         list_work_stats,
         optimize_catalog_db,
@@ -538,8 +537,6 @@ def run_catalog(args: argparse.Namespace) -> None:
     db_path, base_dir = resolve_catalog_db(args.catalog)
 
     if args.catalog_command == "stats":
-        from subquote_bot.store import connect_catalog_db, inspect_catalog_db
-
         inspect_catalog_db(db_path)
         with closing(connect_catalog_db(db_path, read_only=True)) as conn:
             stats = list_work_stats(conn)
@@ -558,8 +555,6 @@ def run_catalog(args: argparse.Namespace) -> None:
         return
 
     if args.catalog_command == "sources":
-        from subquote_bot.store import connect_catalog_db, inspect_catalog_db
-
         inspect_catalog_db(db_path)
         with closing(connect_catalog_db(db_path, read_only=True)) as conn:
             summaries = list_source_summaries(conn, work=args.work)
@@ -591,10 +586,6 @@ def run_catalog(args: argparse.Namespace) -> None:
         return
 
     if args.catalog_command == "export":
-        from unicodedata import normalize
-
-        from subquote_bot.store import connect_catalog_db, inspect_catalog_db
-
         inspect_catalog_db(db_path)
         with closing(connect_catalog_db(db_path, read_only=True)) as conn:
             sources = export_catalog_sources(
@@ -622,15 +613,9 @@ def run_catalog(args: argparse.Namespace) -> None:
             content = _export_jsonl(sources)
         else:
             content = _format_export_txt(sources)
-        total_quotes = sum(len(source.quotes) for source in sources)
-        total_audio = sum(
-            1
-            for source in sources
-            for quote in source.quotes
-            if quote.audio_path is not None
-        )
         if args.output is not None and args.output != Path("-"):
             args.output.write_text(content, encoding="utf-8")
+            total_quotes, total_audio = _export_totals(sources)
             print(
                 f"Exported {len(sources)} sources, {total_quotes} quotes "
                 f"({total_audio} audio) to {args.output}"
@@ -640,8 +625,6 @@ def run_catalog(args: argparse.Namespace) -> None:
         return
 
     if args.catalog_command == "verify":
-        from subquote_bot.store import connect_catalog_db, inspect_catalog_db
-
         inspect_catalog_db(db_path)
         with closing(connect_catalog_db(db_path, read_only=False)) as conn:
             result = verify_catalog(conn, base_dir=base_dir)
@@ -658,8 +641,6 @@ def run_catalog(args: argparse.Namespace) -> None:
         return
 
     if args.catalog_command == "remove":
-        from unicodedata import normalize
-
         with closing(init_catalog_db(db_path)) as conn:
             sources_deleted, quotes_deleted = remove_sources(
                 conn,
