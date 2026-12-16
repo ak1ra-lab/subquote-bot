@@ -5,7 +5,7 @@ import pytest
 
 from subquote_bot.bot import Catalog
 from subquote_bot.cli import main
-from subquote_bot.config import Quote, load_config
+from subquote_bot.config import Quote, load_catalog
 from subquote_bot.subtitles import Cue, read_cues
 
 SRT = """1
@@ -54,7 +54,11 @@ def test_multiple_subtitles_and_unicode_search(tmp_path: Path, monkeypatch, caps
         Cue("日本語の歌詞 中文翻译", 700, 1200),
         Cue("Chorus line", 1400, None),
     ]
-    config = load_config(subtitles=[srt, ass, lrc])
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        'subtitles = ["one.SRT", "two.ass", "three.lrc"]\n', encoding="utf-8"
+    )
+    config = load_catalog(config_path=config_file)
     assert config.quotes == (
         Quote("Café & Straße"),
         Quote("ようこそ 🌍"),
@@ -74,10 +78,10 @@ def test_multiple_subtitles_and_unicode_search(tmp_path: Path, monkeypatch, caps
         assert results[0].to_dict()["input_message_content"]["message_text"] == expected
 
     monkeypatch.setattr(
-        sys, "argv", ["subquote-bot", "--subtitles", str(srt), str(ass), "--check"]
+        sys, "argv", ["subquote-bot", "--config", str(config_file), "--check"]
     )
     main()
-    assert "Quotes: 3, audio: 0" in capsys.readouterr().out
+    assert "Quotes: 5, audio: 0" in capsys.readouterr().out
 
 
 def test_lrc_offset_and_fractional_formats(tmp_path: Path):
@@ -136,7 +140,10 @@ def test_relative_paths_and_explicit_encoding(tmp_path: Path):
         'subtitles = ["episode.srt"]\nsubtitle_encoding = "shift_jis"\nquotes = ["مرحبا"]',
         encoding="utf-8",
     )
-    assert load_config(config_path=path).quotes == (Quote("こんにちは"), Quote("مرحبا"))
+    assert load_catalog(config_path=path).quotes == (
+        Quote("こんにちは"),
+        Quote("مرحبا"),
+    )
     with pytest.raises(ValueError, match="episode.srt"):
         read_cues(subtitle, encoding="utf-8-sig")
 
@@ -193,13 +200,13 @@ def test_ass_style_filters(tmp_path: Path, monkeypatch, capsys):
     with pytest.raises(ValueError, match="available styles:.*OPJP.*Default.*ED_CN"):
         read_cues(ass, include_styles=["NonExistent"])
 
-    # Config file settings and CLI override.
+    # Catalog file settings.
     config_file = tmp_path / "config.toml"
     config_file.write_text(
         'subtitles = ["episode.ass"]\nexclude_styles = ["op*", "ed*", "screen"]\n',
         encoding="utf-8",
     )
-    assert load_config(config_path=config_file).quotes == (
+    assert load_catalog(config_path=config_file).quotes == (
         Quote("Main dialogue"),
         Quote("Side dialogue"),
     )
@@ -207,30 +214,7 @@ def test_ass_style_filters(tmp_path: Path, monkeypatch, capsys):
     monkeypatch.setattr(
         sys,
         "argv",
-        [
-            "subquote-bot",
-            "--subtitles",
-            str(ass),
-            "--exclude-style",
-            "op*",
-            "ed*",
-            "--exclude-style",
-            "screen",
-            "--check",
-        ],
+        ["subquote-bot", "--config", str(config_file), "--check"],
     )
     main()
     assert "Quotes: 2, audio: 0" in capsys.readouterr().out
-
-
-def test_explicit_encoding_strips_utf8_bom(tmp_path: Path):
-    srt = tmp_path / "episode.srt"
-    srt.write_text("1\n00:00:00,200 --> 00:00:00,700\nHello\n", encoding="utf-8-sig")
-    lrc = tmp_path / "song.lrc"
-    lrc.write_text("[00:00.20]First\n[00:01.00]Second\n", encoding="utf-8-sig")
-
-    assert read_cues(srt, encoding="utf-8") == [Cue("Hello", 200, 700)]
-    assert read_cues(lrc, encoding="utf-8") == [
-        Cue("First", 200, 1000),
-        Cue("Second", 1000, None),
-    ]

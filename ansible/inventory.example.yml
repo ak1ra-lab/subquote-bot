@@ -1,0 +1,10 @@
+---
+all:
+  children:
+    subquote_bot:
+      hosts:
+        bot_server:
+          ansible_host: "bot.example.com"
+          ansible_user: "ubuntu"
+      # Put deployment variables in host_vars/bot_server.yml; see
+      # ansible/host_vars.example.yml.

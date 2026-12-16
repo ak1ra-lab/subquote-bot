@@ -9,27 +9,26 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-import argcomplete
-from telegram import Update
-from telegram.error import InvalidToken, TelegramError
-
 from subquote_bot import __version__
-from subquote_bot.bot import build_application
-from subquote_bot.config import load_config
-from subquote_bot.preprocess import preprocess
 
 
 class BotLogFormatter(logging.Formatter):
     """Redact credentials even when the SDK includes them in a traceback."""
 
-    def __init__(self, token: str) -> None:
+    def __init__(self, tokens: Sequence[str]) -> None:
         super().__init__("%(levelname)s %(name)s %(message)s")
-        self.token = token
+        self.tokens = tuple(tokens)
 
     def format(self, record: logging.LogRecord) -> str:
-        if record.exc_info and isinstance(record.exc_info[1], InvalidToken):
-            return "Telegram rejected the bot token"
-        return super().format(record).replace(self.token, "***")
+        if record.exc_info:
+            from telegram.error import InvalidToken
+
+            if isinstance(record.exc_info[1], InvalidToken):
+                return "Telegram rejected the bot token"
+        message = super().format(record)
+        for token in self.tokens:
+            message = message.replace(token, "***")
+        return message
 
 
 def _add_style_filter_options(parser: argparse.ArgumentParser) -> None:
@@ -52,45 +51,32 @@ def _add_style_filter_options(parser: argparse.ArgumentParser) -> None:
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Telegram inline quote bot",
-        epilog="The run command is optional. Example: subquote-bot --quotes quotes.txt",
+        epilog=(
+            "The run command is optional. "
+            "Example: subquote-bot --config examples/config.toml"
+        ),
     )
     parser.add_argument(
         "--version", action="version", version=f"%(prog)s {__version__}"
     )
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="Start the bot or check its configuration")
-    source = run.add_mutually_exclusive_group(required=True)
-    source.add_argument(
-        "--quotes", type=Path, help="UTF-8 text file with one quote per line"
-    )
-    source.add_argument(
-        "--subtitles",
-        nargs="+",
+    run.add_argument(
+        "--config",
         type=Path,
-        help="One or more SRT, ASS or LRC files",
-    )
-    source.add_argument(
-        "--config", type=Path, help="TOML, YAML or JSON configuration file"
-    )
-    run.add_argument(
-        "--subtitle-encoding",
-        help="Override subtitle encoding (default: auto-detect)",
-    )
-    _add_style_filter_options(run)
-    run.add_argument(
-        "--audio-mode",
-        choices=("voice", "audio"),
-        help="Override delivery mode: voice (.ogg) or audio (.mp3)",
+        required=True,
+        help="TOML, YAML or JSON catalog or multi-bot configuration file",
     )
     run.add_argument(
         "--upload-chat-id",
-        default=os.getenv("UPLOAD_CHAT_ID"),
-        help="Override UPLOAD_CHAT_ID and the configured upload chat for local clips",
+        help=(
+            "Override upload_chat_id and UPLOAD_CHAT_ID for a single bot "
+            "(not allowed with a multi-bot configuration)"
+        ),
     )
     run.add_argument(
         "--token",
-        default=os.getenv("BOT_TOKEN"),
-        help="Override BOT_TOKEN and the configured token",
+        help="Override BOT_TOKEN for a single bot",
     )
     run.add_argument(
         "--check", action="store_true", help="Validate inputs offline without a token"
@@ -129,50 +115,51 @@ def create_parser() -> argparse.ArgumentParser:
     prepare.add_argument(
         "--output", type=Path, required=True, help="New or empty output directory"
     )
-    target = prepare.add_mutually_exclusive_group()
-    target.add_argument(
-        "--upload-chat-id", help="Save the Telegram upload chat ID in config.json"
-    )
-    target.add_argument(
-        "--url-prefix", help="Public URL of the generated clips directory"
-    )
     return parser
 
 
 def run(args: argparse.Namespace) -> None:
-    config = load_config(
+    from subquote_bot.config import load_bot_configs
+
+    configs = load_bot_configs(
         config_path=args.config,
-        quotes_file=args.quotes,
-        subtitles=args.subtitles,
-        subtitle_encoding=args.subtitle_encoding,
-        include_styles=args.include_style,
-        exclude_styles=args.exclude_style,
-        audio_mode=args.audio_mode,
         upload_chat_id=args.upload_chat_id,
         token=args.token,
+        require_tokens=not args.check,
     )
     if args.check:
-        audio_count = sum(q.audio is not None for q in config.quotes)
-        print(f"Quotes: {len(config.quotes)}, audio: {audio_count}")
+        for config in configs:
+            audio_count = sum(q.audio is not None for q in config.catalog.quotes)
+            print(
+                f"{config.name}: Quotes: {len(config.catalog.quotes)}, audio: {audio_count}"
+            )
         return
-    if config.token:
+
+    tokens = [config.token for config in configs if config.token]
+    if tokens:
         handler = logging.StreamHandler()
-        handler.setFormatter(BotLogFormatter(config.token))
+        handler.setFormatter(BotLogFormatter(tokens))
         logging.basicConfig(handlers=[handler])
+    import asyncio
+
+    from telegram.error import InvalidToken, TelegramError
+
+    from subquote_bot.bot import run_bots
+
     try:
-        build_application(config).run_polling(
-            allowed_updates=[Update.INLINE_QUERY], drop_pending_updates=True
-        )
+        asyncio.run(run_bots(configs))
     except InvalidToken as exc:
         raise ValueError("Invalid bot token") from exc
     except TelegramError as exc:
         message = str(exc)
-        if config.token:
-            message = message.replace(config.token, "***")
+        for token in tokens:
+            message = message.replace(token, "***")
         raise ValueError(f"Telegram request failed: {message}") from exc
 
 
 def run_preprocess(args: argparse.Namespace) -> None:
+    from subquote_bot.preprocess import preprocess
+
     logging.basicConfig(format="%(levelname)s %(message)s")
     path = preprocess(
         subtitles=args.subtitles,
@@ -183,23 +170,21 @@ def run_preprocess(args: argparse.Namespace) -> None:
         include_styles=args.include_style,
         exclude_styles=args.exclude_style,
         audio_mode=args.audio_mode,
-        upload_chat_id=args.upload_chat_id,
-        url_prefix=args.url_prefix,
     )
     print(f"Wrote {path}")
-    if (
-        (path.parent / "clips").is_dir()
-        and not args.upload_chat_id
-        and not args.url_prefix
-    ):
+    if (path.parent / "clips").is_dir():
         print(
-            "Provide --upload-chat-id or UPLOAD_CHAT_ID when starting the bot with local clips."
+            "Local clips require upload_chat_id: set it in the catalog or bots file, "
+            "or pass --upload-chat-id or UPLOAD_CHAT_ID when running the bot."
         )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = create_parser()
-    argcomplete.autocomplete(parser)
+    if "_ARGCOMPLETE" in os.environ:
+        import argcomplete
+
+        argcomplete.autocomplete(parser)
     arguments = list(argv) if argv is not None else sys.argv[1:]
     if (
         arguments

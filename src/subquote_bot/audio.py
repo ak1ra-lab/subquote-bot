@@ -10,7 +10,7 @@ from pathlib import Path
 from telegram import Bot, InputFile
 from telegram.error import RetryAfter, TelegramError
 
-from subquote_bot.config import AudioMode, Config, Quote
+from subquote_bot.config import AudioMode, CatalogConfig, Quote
 
 
 async def upload(
@@ -53,7 +53,7 @@ async def upload(
             return message.audio.file_id
 
 
-async def prepare_audio(bot: Bot, config: Config) -> dict[Quote, str]:
+async def prepare_audio(bot: Bot, config: CatalogConfig) -> dict[Quote, str]:
     """Cache by bot and file content (plus title for audio), committing each upload."""
     local: list[tuple[Quote, Path]] = []
     for quote in config.quotes:

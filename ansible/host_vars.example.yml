@@ -1,0 +1,24 @@
+---
+# Copy to ansible/host_vars/bot_server.yml (or another inventory host_vars
+# location) and adjust to the target host.
+#
+# Install source for ak1ra_lab.general.pyproject_install: local | pypi | testpypi
+pyproject_install_source: "local"
+
+# Optional global overrides:
+# subquote_bot_state_root: "/var/lib/subquote-bot"
+# subquote_bot_user: "subquote-bot"
+# subquote_bot_group: "subquote-bot"
+# subquote_bot_service_enabled: true
+# subquote_bot_service_state: "started"
+
+# Bots deployed under one subquote-bot.service process, keyed by bot name.
+# Each src is a local directory (relative to the repository root, or absolute)
+# containing the catalog config file and clips. Tokens are rendered into the
+# remote 0600 bots.toml.
+subquote_bot_bots:
+  mybot:
+    src: "config/mybot"
+    token: "{{ vault_mybot_token }}"
+    # catalog_file: "config.json"
+    # upload_chat_id: "-1001234567890"

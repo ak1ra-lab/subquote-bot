@@ -1,0 +1,180 @@
+---
+- name: "Deploy subquote-bot"
+  hosts: '{{ subquote_bot_hosts | default("subquote_bot") }}'
+  gather_facts: true
+  become: true
+
+  vars:
+    pyproject_install_package_name: "subquote-bot"
+    _subquote_bot_state_root: '{{ subquote_bot_state_root | default("/var/lib/subquote-bot") }}'
+    _subquote_bot_venv_dir: '{{ pyproject_install_venv_dir | default([_subquote_bot_state_root, "venv"] | ansible.builtin.path_join) }}'
+    _subquote_bot_user: '{{ subquote_bot_user | default("subquote-bot") }}'
+    _subquote_bot_group: '{{ subquote_bot_group | default("subquote-bot") }}'
+    _subquote_bot_bots: '{{ subquote_bot_bots | default({}) }}'
+    _subquote_bot_project_root: '{{ pyproject_install_local_project_root | default(playbook_dir | ansible.builtin.dirname) }}'
+
+  handlers:
+    - name: "Reload systemd daemon"
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: "Restart subquote-bot service"
+      when: subquote_bot_service_state | default('started') == 'started'
+      ansible.builtin.systemd_service:
+        name: "subquote-bot.service"
+        daemon_reload: true
+        state: restarted
+
+  tasks:
+    - name: "Validate subquote_bot_bots input"
+      ansible.builtin.assert:
+        that:
+          - _subquote_bot_bots is mapping
+          - _subquote_bot_bots | length > 0
+        fail_msg: "Define at least one entry in subquote_bot_bots."
+
+    - name: "Validate bot definitions"
+      ansible.builtin.assert:
+        that:
+          - subquote_bot_entry.key is ansible.builtin.regex('^[A-Za-z0-9._-]+$')
+          - subquote_bot_entry.key not in ['.', '..']
+          - subquote_bot_entry.value['src'] is defined
+          - subquote_bot_entry.value['src'] | string | length > 0
+          - subquote_bot_entry.value['token'] is defined
+          - subquote_bot_entry.value['token'] | string | length > 0
+          - subquote_bot_entry.value['catalog_file'] | default('config.json') is ansible.builtin.regex('^[A-Za-z0-9][A-Za-z0-9._-]*$')
+          - "'..' not in (subquote_bot_entry.value['catalog_file'] | default('config.json'))"
+        fail_msg: "Each bot requires a safe name, src directory, and token."
+      loop: '{{ _subquote_bot_bots | ansible.builtin.dict2items }}'
+      loop_control:
+        loop_var: subquote_bot_entry
+        label: '{{ subquote_bot_entry.key | default("unnamed") }}'
+
+    - name: "Install subquote-bot into shared virtual environment"
+      ansible.builtin.import_role:
+        name: ak1ra_lab.general.pyproject_install
+
+    - name: "Ensure rsync is installed on target host"
+      ansible.builtin.package:
+        name: "rsync"
+        state: present
+
+    - name: "Schedule service restart after local wheel reinstall"
+      when: pyproject_install_source | default('local') == 'local'
+      ansible.builtin.debug:
+        msg: "Local wheel reinstalled; scheduling service restart."
+        verbosity: 1
+      notify:
+        - "Restart subquote-bot service"
+      changed_when: true
+
+    - name: "Ensure subquote-bot system group exists"
+      ansible.builtin.group:
+        name: '{{ _subquote_bot_group }}'
+        system: true
+        state: present
+
+    - name: "Ensure subquote-bot system user exists"
+      ansible.builtin.user:
+        name: '{{ _subquote_bot_user }}'
+        group: '{{ _subquote_bot_group }}'
+        home: '{{ _subquote_bot_state_root }}'
+        create_home: false
+        shell: "/usr/sbin/nologin"
+        system: true
+        state: present
+
+    - name: "Ensure subquote-bot state directory exists"
+      ansible.builtin.file:
+        path: '{{ _subquote_bot_state_root }}'
+        state: directory
+        owner: '{{ _subquote_bot_user }}'
+        group: '{{ _subquote_bot_group }}'
+        mode: "0700"
+
+    - name: "Ensure bot state directories exist"
+      ansible.builtin.file:
+        path: '{{ [_subquote_bot_state_root, subquote_bot_entry.key] | ansible.builtin.path_join }}'
+        state: directory
+        owner: '{{ _subquote_bot_user }}'
+        group: '{{ _subquote_bot_group }}'
+        mode: "0700"
+      loop: '{{ _subquote_bot_bots | ansible.builtin.dict2items }}'
+      loop_control:
+        loop_var: subquote_bot_entry
+        label: '{{ subquote_bot_entry.key }}'
+
+    - name: "Install subquote-bot systemd service"
+      ansible.builtin.template:
+        src: "templates/subquote-bot.service.j2"
+        dest: "/etc/systemd/system/subquote-bot.service"
+        owner: "root"
+        group: "root"
+        mode: "0644"
+      notify:
+        - "Reload systemd daemon"
+        - "Restart subquote-bot service"
+
+    # NOTE: ansible.posix.synchronize invokes local rsync over SSH and bypasses
+    # Ansible's become password prompt. Non-root SSH users therefore require
+    # passwordless sudo (NOPASSWD) on the target host, and rsync must exist on
+    # both the control node and target host. Local or legacy cache files
+    # (subquote-bot.sqlite3* and .subquote-bot.sqlite3*) are excluded so
+    # delete=true only prunes old clips; the active service cache lives beside
+    # bots.toml in the state root.
+    - name: "Synchronize bot catalogs and clips to remote host"
+      ansible.posix.synchronize:
+        src: >-
+          {{
+            [
+              subquote_bot_entry.value['src']
+              if subquote_bot_entry.value['src'] is ansible.builtin.regex('^/')
+              else [_subquote_bot_project_root, subquote_bot_entry.value['src']] | ansible.builtin.path_join,
+              '',
+            ] | ansible.builtin.path_join
+          }}
+        dest: '{{ [_subquote_bot_state_root, subquote_bot_entry.key, ""] | ansible.builtin.path_join }}'
+        archive: true
+        delete: true
+        rsync_opts:
+          - '--chown={{ _subquote_bot_user }}:{{ _subquote_bot_group }}'
+          - "--chmod=D0700,F0600"
+          - "--exclude=subquote-bot.sqlite3*"
+          - "--exclude=.subquote-bot.sqlite3*"
+      loop: '{{ _subquote_bot_bots | ansible.builtin.dict2items }}'
+      loop_control:
+        loop_var: subquote_bot_entry
+        label: '{{ subquote_bot_entry.key }}'
+      notify:
+        - "Restart subquote-bot service"
+
+    - name: "Render subquote-bot service configuration"
+      ansible.builtin.template:
+        src: "templates/bots.toml.j2"
+        dest: '{{ [_subquote_bot_state_root, "bots.toml"] | ansible.builtin.path_join }}'
+        owner: '{{ _subquote_bot_user }}'
+        group: '{{ _subquote_bot_group }}'
+        mode: "0600"
+      no_log: true
+      notify:
+        - "Restart subquote-bot service"
+
+    - name: "Validate subquote-bot configuration offline before starting service"
+      when: not ansible_check_mode
+      become: true
+      become_user: '{{ _subquote_bot_user }}'
+      ansible.builtin.command:
+        argv:
+          - '{{ [_subquote_bot_venv_dir, "bin", "subquote-bot"] | ansible.builtin.path_join }}'
+          - "run"
+          - "--config"
+          - '{{ [_subquote_bot_state_root, "bots.toml"] | ansible.builtin.path_join }}'
+          - "--check"
+      changed_when: false
+
+    - name: "Ensure subquote-bot service is enabled and started"
+      ansible.builtin.systemd_service:
+        name: "subquote-bot.service"
+        daemon_reload: true
+        enabled: '{{ subquote_bot_service_enabled | default(true) | ansible.builtin.bool }}'
+        state: '{{ subquote_bot_service_state | default("started") }}'

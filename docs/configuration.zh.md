@@ -1,11 +1,10 @@
 # 配置
 
-## 语录目录与加载顺序
+## 语录目录文件
 
-配置文件支持 TOML（`.toml`）、YAML（`.yaml` 或 `.yml`）和 JSON（`.json`）。可以把 token 和语录写在同一个文件里，但请勿提交含真实 token 的配置。未知字段会报错。
+语录目录支持 TOML（`.toml`）、YAML（`.yaml` 或 `.yml`）和 JSON（`.json`）。其中只包含语录、字幕、音频和搜索设置，不包含机器人 token。未知字段会报错。
 
 ```toml
-token = "换成你的 token"
 page_size = 10
 quotes = [
     "等雨停了，我们就出发。",
@@ -14,20 +13,23 @@ quotes = [
 ]
 ```
 
-保存为 `config.toml` 后，可以离线检查或启动机器人：
+保存为 `config.toml` 后，可以离线检查或启动单个机器人：
 
 ```bash
 uv run subquote-bot --config config.toml --check
+export BOT_TOKEN='换成你的 token'
 uv run subquote-bot --config config.toml
 ```
 
-配置中的来源按以下顺序加载：
+如果文件顶层包含 `bots` 表，则它是多机器人服务配置，详见下文“单进程运行多个机器人”。否则 `--config` 会将文件作为语录目录加载。
+
+目录文件中的来源按以下顺序加载：
 
 1. `quotes_file`
 2. `subtitles`
 3. `quotes`
 
-配置文件中的 `quotes_file`、`subtitles` 和相对本地音频路径均以配置文件所在目录为基准；命令行直接传入的路径以当前工作目录为基准。每条语录都会去掉首尾空白；文本文件中的空行会被跳过，完全相同的条目只保留一次。
+配置中的 `quotes_file`、`subtitles` 和相对本地音频路径均以该目录文件所在目录为基准。每条语录都会去掉首尾空白；文本文件中的空行会被跳过，完全相同的条目只保留一次。
 
 ### 文本来源
 
@@ -36,9 +38,9 @@ uv run subquote-bot --config config.toml
 
 ### 字幕与歌词
 
-`--subtitles` 可传入一个或多个 SRT、ASS 或 LRC 文件，也可以在配置中填写 `subtitles`。每个字幕事件或歌词行按文件顺序生成一条语录；仅发送文本时时间戳会被忽略。多行字幕用空格连接，格式标签会被去掉，空白、ASS 注释和绘图会被跳过；LRC 中同一时间戳的多行（如双语歌词）会自动合并。
+在配置中填写 `subtitles`，可指定一个或多个 SRT、ASS 或 LRC 文件。每个字幕事件或歌词行按文件顺序生成一条语录；仅发送文本时时间戳会被忽略。多行字幕用空格连接，格式标签会被去掉，空白、ASS 注释和绘图会被跳过；LRC 中同一时间戳的多行（如双语歌词）会自动合并。
 
-字幕编码默认自动检测（UTF-8、UTF-16、GB18030、Big5、Shift_JIS 等），可用 `--subtitle-encoding gb18030` 或配置中的 `subtitle_encoding` 强制指定。只读取字幕不需要安装 FFmpeg。
+字幕编码默认自动检测（UTF-8、UTF-16、GB18030、Big5、Shift_JIS 等），可用配置中的 `subtitle_encoding` 强制指定；`preprocess` 可使用 `--subtitle-encoding`。只读取字幕不需要安装 FFmpeg。
 
 ```toml
 subtitles = ["episode01.srt", "episode02.ass", "song.lrc"]
@@ -47,9 +49,43 @@ subtitles = ["episode01.srt", "episode02.ass", "song.lrc"]
 # exclude_styles = ["OP*", "ED*", "Screen*"]
 ```
 
-ASS 样式过滤可在命令行使用 `--include-style` / `--exclude-style`，或在配置中使用 `include_styles` / `exclude_styles`。模式为大小写不敏感通配符，例如 `--exclude-style 'OP*' 'ED*' 'Screen*'` 会跳过 OP、ED 和屏幕字样式。过滤只对 ASS 生效，其他格式原样通过。如果过滤后没有 ASS 对白，报错会列出可用样式。
+ASS 样式过滤可在配置中使用 `include_styles` / `exclude_styles`，或在 `preprocess` 中使用 `--include-style` / `--exclude-style`。模式为大小写不敏感通配符，例如 `exclude_styles = ["OP*", "ED*", "Screen*"]` 会跳过 OP、ED 和屏幕字样式。过滤只对 ASS 生效，其他格式原样通过。如果过滤后没有 ASS 对白，报错会列出可用样式。
 
 如需按字幕时间轴切出语音或音频，详见[预处理](preprocessing.md)。
+
+## 单进程运行多个机器人
+
+服务配置可以在一个进程中同时运行多个机器人，让它们共享 Python 运行时和已加载的库。格式同样是 TOML、YAML 或 JSON，顶层使用以机器人名称为键的 `bots` 表：
+
+```toml
+[bots.rain]
+catalog = "rain/config.json"
+token_env = "RAIN_BOT_TOKEN"
+
+[bots.night]
+catalog = "night/config.json"
+token = "换成你的 token"
+# upload_chat_id = -1001234567890
+```
+
+YAML 或 JSON 中对应的是以机器人名称为键的 `bots` mapping。
+
+每个表的键就是用于日志和错误信息的机器人名称，必须匹配 `^[A-Za-z0-9._-]+$`，且不能是 `.` 或 `..`。每个机器人表包含：
+
+- `catalog`：语录目录文件路径，相对于服务配置所在目录；目录内部的路径仍相对于该目录文件所在目录。
+- `token_env`（环境变量名）或 `token`（字面值）二选一。建议使用 `token_env`，避免把凭据写入配置文件。
+- 可选的 `upload_chat_id`，覆盖目录中的本地音频上传聊天设置。
+
+同一服务中的所有机器人共享服务配置文件旁的 `subquote-bot.sqlite3` 上传缓存。缓存记录按 Telegram 机器人 ID 区分，每个机器人只使用自己的 `file_id`。
+
+运行或离线检查所有机器人：
+
+```bash
+uv run subquote-bot --config bots.toml --check
+uv run subquote-bot --config bots.toml
+```
+
+以上为最小示例。所有机器人共享一个事件循环和进程，但各自维护独立的语录目录、上传缓存和 Telegram 客户端。当 `--config` 指向多机器人配置时，不能同时使用单机器人选项 `--token` 和 `--upload-chat-id`。离线 `--check` 会验证每个目录，且不要求设置 `token_env` 指向的环境变量。
 
 ## 搜索与分页
 
@@ -59,7 +95,7 @@ ASS 样式过滤可在命令行使用 `--include-style` / `--exclude-style`，�
 
 ## 语音与音频语录
 
-在 `quotes` 中使用带 `audio` 字段的对象。`audio_mode` 可设为 `"voice"`（语音条，`.ogg`）或 `"audio"`（音频卡片，`.mp3`）；命令行的 `--audio-mode` 会覆盖配置。未指定模式时按扩展名判断：`.ogg` 为语音条，`.mp3` 为音频卡片。
+在 `quotes` 中使用带 `audio` 字段的对象。可在配置中将 `audio_mode` 设为 `"voice"`（语音条，`.ogg`）或 `"audio"`（音频卡片，`.mp3`）；生成切片时由 `preprocess --audio-mode` 选择格式。未指定模式时按扩展名判断：`.ogg` 为语音条，`.mp3` 为音频卡片。
 
 ```toml
 url_prefix = "https://media.example.org/clips/"
@@ -80,7 +116,7 @@ quotes = [
 | --- | --- |
 | 完整 HTTP(S) URL | 按 `audio_mode` 作为远程[语音条](https://core.telegram.org/bots/api#inlinequeryresultvoice)（`.ogg`）或[音频](https://core.telegram.org/bots/api#inlinequeryresultaudio)（`.mp3`）使用 |
 | 配置了 `url_prefix` 的相对路径 | 拼到 `url_prefix` 下；上例会解析为 `https://media.example.org/clips/天气/rain.ogg` |
-| 未配置 `url_prefix` 的相对路径，或本地绝对路径 | 相对路径以配置文件所在目录为基准，启动时通过 [sendVoice](https://core.telegram.org/bots/api#sendvoice) / [sendAudio](https://core.telegram.org/bots/api#sendaudio) 上传，之后用 `file_id` 返回结果 |
+| 未配置 `url_prefix` 的相对路径，或本地绝对路径 | 相对路径以目录文件所在目录为基准，启动时通过 [sendVoice](https://core.telegram.org/bots/api#sendvoice) / [sendAudio](https://core.telegram.org/bots/api#sendaudio) 上传，之后用 `file_id` 返回结果 |
 
 远程 URL 必须是 Telegram 能直接访问的绝对 `http://` 或 `https://` 地址，并提供正确格式的文件：语音条需 OGG Opus，音频需 MP3。[inline 结果中的 URL 对用户可见](https://core.telegram.org/bots/api#inlinequeryresult)，请勿使用包含私密凭据的地址。`url_prefix` 不能包含查询参数或片段，相对音频路径也必须位于该前缀之下。
 
@@ -88,13 +124,16 @@ quotes = [
 
 本地音频需要配置 `upload_chat_id`：可以是数字聊天 ID，或具有发帖权限的频道用户名（如 `"@my_channel"`）。建议使用专用私密频道。**首次启动会向该聊天逐条发送切片**，请先确认目标聊天和语录数量。文件必须非空、不超过 50 MB，且扩展名 `.ogg` 或 `.mp3` 与所选模式一致。生成的 `file_id` 绑定到机器人本身，可在任意其他群组和私聊中复用。所有能调用机器人的用户都可以搜索并发送这些语录。
 
-上传结果缓存在配置文件旁的 `.subquote-bot.sqlite3` 中，因此该目录必须可写。相同机器人和文件内容会复用上传结果（音频模式还按标题区分）。需要强制重新上传时，请在停机后移走缓存文件。
+上传结果缓存在顶层 `--config` 文件旁的 `subquote-bot.sqlite3` 中，因此该目录必须可写。多机器人服务配置中，所有机器人共享 `bots.toml` 旁的同一个缓存文件，记录按 Telegram 机器人 ID 区分。相同机器人和文件内容会复用上传结果（音频模式还按标题区分）。需要强制重新上传时，请在停机后移走缓存文件。
 
 ## 选项优先级
 
-- token：`--token` > `BOT_TOKEN` > 配置中的 `token`。
-- 上传聊天：`--upload-chat-id` > `UPLOAD_CHAT_ID` > 配置中的 `upload_chat_id`。
-- 音频模式：`--audio-mode` > 配置中的 `audio_mode` > 文件扩展名。
-- 样式过滤和字幕编码：提供命令行选项时覆盖配置中的值。
+对于通过单个语录目录启动的机器人：
 
-`--check` 会离线检查配置、语录、字幕以及本地切片的路径和大小，不需要 token 或上传聊天 ID；它不会连接 Telegram，也不会验证远程链接、token 或音频编码。
+- token：`--token` > `BOT_TOKEN`；语录目录文件不接受 token。
+- 上传聊天：`--upload-chat-id` > `UPLOAD_CHAT_ID` > 配置中的 `upload_chat_id`。
+- 音频模式、样式过滤、字幕编码、`url_prefix` 和语录来源均来自配置；`preprocess` 在生成目录时接受自己的字幕、样式过滤和音频模式选项。
+
+多机器人服务配置中，每个条目通过 `token` 或 `token_env` 解析 token，可选的 `upload_chat_id` 覆盖其目录中的设置；不能同时使用单机器人命令行覆盖项（`--token`、`--upload-chat-id`）。
+
+`--check` 会离线检查配置、语录、字幕以及本地切片的路径和大小，不需要 token 或上传聊天 ID；它不会连接 Telegram，也不会验证远程链接、token 或音频编码。对于多机器人配置，它会检查所有目录，且不要求提供凭据环境变量。

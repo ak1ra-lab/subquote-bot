@@ -14,7 +14,7 @@ from subquote_bot.config import (
     MAX_AUDIO_TEXT_LENGTH,
     MAX_TEXT_LENGTH,
     AudioMode,
-    Settings,
+    CatalogSettings,
     resolve_audio,
 )
 from subquote_bot.subtitles import Cue, read_cues
@@ -350,8 +350,6 @@ def preprocess(
     include_styles: Sequence[str] | None = None,
     exclude_styles: Sequence[str] | None = None,
     audio_mode: AudioMode = "voice",
-    upload_chat_id: str | None = None,
-    url_prefix: str | None = None,
 ) -> Path:
     if audio_track < 0:
         raise ValueError("--audio-track must be zero or greater")
@@ -393,12 +391,8 @@ def preprocess(
         raise ValueError("No valid subtitle cues found")
 
     total_clips = sum(media_path is not None for media_path, _ in tasks)
-    settings = Settings.model_validate(
-        {
-            "url_prefix": url_prefix,
-            "upload_chat_id": upload_chat_id,
-            "audio_mode": audio_mode if total_clips else None,
-        }
+    settings = CatalogSettings.model_validate(
+        {"audio_mode": audio_mode if total_clips else None}
     )
     extension = AUDIO_MODE_EXTENSIONS[audio_mode]
     output = output.resolve()
@@ -417,14 +411,11 @@ def preprocess(
                 continue
             clip_index += 1
             name = f"{clip_index:06}{extension}"
-            if url_prefix:
-                resolve_audio(name, settings)
             extract_clip(
                 media_path, audio_track, cue, clips / name, audio_mode=audio_mode
             )
-            source = name if url_prefix else f"clips/{name}"
-            if not url_prefix:
-                resolve_audio(source, settings, base=staging)
+            source = f"clips/{name}"
+            resolve_audio(source, settings, base=staging)
             quotes.append({"text": cue.text, "audio": source})
             if clip_index % 50 == 0:
                 print(f"Extracted {clip_index}/{total_clips} clips", flush=True)

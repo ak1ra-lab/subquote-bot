@@ -1,4 +1,3 @@
-import asyncio
 import json
 import logging
 import sys
@@ -44,22 +43,17 @@ def test_version_flag(capsys):
 def test_startup_error_hides_token(
     code, payload, expected, tmp_path, monkeypatch, capsys
 ):
-    path = tmp_path / "quotes.txt"
-    path.write_text("hello")
+    path = tmp_path / "config.toml"
+    path.write_text('quotes = ["hello"]', encoding="utf-8")
     token = "123456:test-secret"
     monkeypatch.setenv("BOT_TOKEN", token)
-    monkeypatch.setattr(sys, "argv", ["subquote-bot", "--quotes", str(path)])
+    monkeypatch.setattr(sys, "argv", ["subquote-bot", "--config", str(path)])
     monkeypatch.setattr(logging.root, "handlers", [])
     response = AsyncMock(return_value=(code, json.dumps(payload).encode()))
     monkeypatch.setattr(HTTPXRequest, "do_request", response)
 
-    # run_polling takes ownership of the event loop and closes it on shutdown.
-    asyncio.set_event_loop(asyncio.new_event_loop())
-    try:
-        with pytest.raises(SystemExit) as exit_info:
-            main()
-    finally:
-        asyncio.set_event_loop(None)
+    with pytest.raises(SystemExit) as exit_info:
+        main()
     assert exit_info.value.code == 2
     stderr = capsys.readouterr().err
     assert expected in stderr
@@ -67,9 +61,61 @@ def test_startup_error_hides_token(
     response.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--quotes", "quotes.txt"],
+        ["--subtitles", "episode.srt"],
+        ["--subtitle-encoding", "utf-8"],
+        ["--include-style", "Default"],
+        ["--exclude-style", "OP*"],
+        ["--audio-mode", "voice"],
+    ],
+)
+def test_run_rejects_removed_options(tmp_path, options):
+    from subquote_bot.cli import create_parser
+
+    parser = create_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["run", "--config", str(tmp_path / "config.toml"), *options])
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--upload-chat-id", "-100123"],
+        ["--url-prefix", "https://example.org/clips/"],
+    ],
+)
+def test_preprocess_rejects_removed_options(tmp_path, options):
+    from subquote_bot.cli import create_parser
+
+    parser = create_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "preprocess",
+                "--subtitles",
+                str(tmp_path / "episode.srt"),
+                "--output",
+                str(tmp_path / "out"),
+                *options,
+            ]
+        )
+
+
+def test_run_requires_config(capsys):
+    from subquote_bot.cli import create_parser
+
+    parser = create_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["run"])
+    assert "--config" in capsys.readouterr().err
+
+
 def test_upload_chat_id_env_precedence(tmp_path, monkeypatch):
     from subquote_bot.cli import create_parser
-    from subquote_bot.config import load_config
+    from subquote_bot.config import load_bot_configs
 
     config_file = tmp_path / "config.json"
     config_file.write_text(
@@ -79,28 +125,29 @@ def test_upload_chat_id_env_precedence(tmp_path, monkeypatch):
 
     monkeypatch.setenv("UPLOAD_CHAT_ID", " -100999 ")
     args = create_parser().parse_args(["run", "--config", str(config_file)])
-    assert (
-        load_config(
-            config_path=args.config, upload_chat_id=args.upload_chat_id
-        ).upload_chat_id
-        == "-100999"
+    assert args.upload_chat_id is None
+    (bot,) = load_bot_configs(
+        config_path=args.config,
+        upload_chat_id=args.upload_chat_id,
+        require_tokens=False,
     )
+    assert bot.catalog.upload_chat_id == "-100999"
 
     args_cli = create_parser().parse_args(
         ["run", "--config", str(config_file), "--upload-chat-id", "@from_cli"]
     )
-    assert (
-        load_config(
-            config_path=args_cli.config, upload_chat_id=args_cli.upload_chat_id
-        ).upload_chat_id
-        == "@from_cli"
+    (bot,) = load_bot_configs(
+        config_path=args_cli.config,
+        upload_chat_id=args_cli.upload_chat_id,
+        require_tokens=False,
     )
+    assert bot.catalog.upload_chat_id == "@from_cli"
 
     monkeypatch.setenv("UPLOAD_CHAT_ID", "   ")
     args_blank = create_parser().parse_args(["run", "--config", str(config_file)])
-    assert (
-        load_config(
-            config_path=args_blank.config, upload_chat_id=args_blank.upload_chat_id
-        ).upload_chat_id
-        == "@from_config"
+    (bot,) = load_bot_configs(
+        config_path=args_blank.config,
+        upload_chat_id=args_blank.upload_chat_id,
+        require_tokens=False,
     )
+    assert bot.catalog.upload_chat_id == "@from_config"

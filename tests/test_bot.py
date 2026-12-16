@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+import os
+import signal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,8 +11,8 @@ from telegram import Update
 from telegram.error import BadRequest, NetworkError
 from telegram.request import HTTPXRequest
 
-from subquote_bot.bot import Catalog, build_application, handle_error
-from subquote_bot.config import load_config
+from subquote_bot.bot import Catalog, build_application, handle_error, run_bots
+from subquote_bot.config import BotConfig, load_catalog
 
 
 @pytest.fixture
@@ -20,7 +22,7 @@ def catalog(tmp_path: Path) -> Catalog:
         'page_size = 2\nquotes = ["月亮 A", "A", "月 B a", "月 a", "月"]',
         encoding="utf-8",
     )
-    return Catalog(load_config(config_path=path), {})
+    return Catalog(load_catalog(config_path=path), {})
 
 
 def test_random_page(catalog: Catalog):
@@ -47,7 +49,6 @@ def test_telegram_round_trip(tmp_path: Path, monkeypatch):
     clip.write_bytes(b"first")
     path.write_text(
         f"""
-        token = "123:test"
         upload_chat_id = 42
         url_prefix = "https://example.org/clips"
         quotes = [
@@ -59,7 +60,7 @@ def test_telegram_round_trip(tmp_path: Path, monkeypatch):
     """,
         encoding="utf-8",
     )
-    config = load_config(config_path=path)
+    config = BotConfig("test", "123:test", load_catalog(config_path=path))
     uploads = []
     answers = []
 
@@ -142,7 +143,6 @@ def test_telegram_voice_round_trip(tmp_path: Path, monkeypatch):
     clip.write_bytes(b"voice-first")
     path.write_text(
         f"""
-        token = "123:test"
         upload_chat_id = 42
         url_prefix = "https://example.org/clips"
         audio_mode = "voice"
@@ -153,7 +153,7 @@ def test_telegram_voice_round_trip(tmp_path: Path, monkeypatch):
     """,
         encoding="utf-8",
     )
-    config = load_config(config_path=path)
+    config = BotConfig("test", "123:test", load_catalog(config_path=path))
     uploads = []
     answers = []
 
@@ -260,3 +260,88 @@ def test_expired_inline_query_and_network_error_handling(
         record.levelno == logging.WARNING and "Server disconnected" in record.message
         for record in caplog.records
     )
+
+
+def test_run_bots_starts_and_stops_all_applications(monkeypatch):
+    events = []
+
+    class FakeUpdater:
+        def __init__(self, name: str):
+            self.name = name
+            self.running = False
+
+        async def start_polling(self, **kwargs):
+            assert kwargs["allowed_updates"] == [Update.INLINE_QUERY]
+            assert kwargs["drop_pending_updates"] is True
+            events.append(f"{self.name}:poll")
+            self.running = True
+
+        async def stop(self):
+            events.append(f"{self.name}:updater-stop")
+            self.running = False
+
+    class FakeApp:
+        def __init__(self, name: str):
+            self.name = name
+            self.updater = FakeUpdater(name)
+            self.running = False
+
+        async def initialize(self):
+            events.append(f"{self.name}:initialize")
+
+        async def post_init(self, app):
+            events.append(f"{app.name}:post-init")
+
+        async def start(self):
+            events.append(f"{self.name}:start")
+            self.running = True
+            if self.name == "b":
+                asyncio.get_running_loop().call_soon(
+                    os.kill, os.getpid(), signal.SIGINT
+                )
+
+        async def stop(self):
+            events.append(f"{self.name}:stop")
+            self.running = False
+
+        async def post_stop(self, app):
+            events.append(f"{app.name}:post-stop")
+
+        async def shutdown(self):
+            events.append(f"{self.name}:shutdown")
+
+        async def post_shutdown(self, app):
+            events.append(f"{app.name}:post-shutdown")
+
+    monkeypatch.setattr(
+        "subquote_bot.bot.build_application",
+        lambda config: FakeApp(config.name),
+    )
+    asyncio.run(
+        run_bots(
+            [
+                SimpleNamespace(name="a"),  # type: ignore[list-item]
+                SimpleNamespace(name="b"),  # type: ignore[list-item]
+            ]
+        )
+    )
+    assert events == [
+        "a:initialize",
+        "a:post-init",
+        "b:initialize",
+        "b:post-init",
+        "a:poll",
+        "a:start",
+        "b:poll",
+        "b:start",
+        "b:updater-stop",
+        "b:stop",
+        "b:post-stop",
+        "b:shutdown",
+        "b:post-shutdown",
+        "a:updater-stop",
+        "a:stop",
+        "a:post-stop",
+        "a:shutdown",
+        "a:post-shutdown",
+    ]

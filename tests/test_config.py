@@ -5,16 +5,17 @@ from pathlib import Path
 import pytest
 
 from subquote_bot.cli import main
-from subquote_bot.config import Quote, load_config
+from subquote_bot.config import Quote, load_bot_configs, load_catalog
 
 
 def test_plain_text(tmp_path: Path):
-    path = tmp_path / "quotes.txt"
-    path.write_bytes("\ufeff 你好 \r\n\r\n你好\r\n#台词\n".encode())
-    config = load_config(quotes_file=path, token="secret")
-    assert config.quotes == (Quote("你好"), Quote("#台词"))
-    assert config.token == "secret"
-    assert "secret" not in repr(config)
+    (tmp_path / "quotes.txt").write_bytes(
+        "\ufeff 你好 \r\n\r\n你好\r\n#台词\n".encode()
+    )
+    path = tmp_path / "config.toml"
+    path.write_text('quotes_file = "quotes.txt"\n', encoding="utf-8")
+    catalog = load_catalog(config_path=path)
+    assert catalog.quotes == (Quote("你好"), Quote("#台词"))
 
 
 @pytest.mark.parametrize(
@@ -22,12 +23,12 @@ def test_plain_text(tmp_path: Path):
     [
         (
             "toml",
-            'token = "secret"\nquotes_file = "q.txt"\nquotes = ["乙", {text="丙"}]',
+            'quotes_file = "q.txt"\nquotes = ["乙", {text="丙"}]',
         ),
-        ("yaml", 'token: secret\nquotes_file: q.txt\nquotes: ["乙", {text: "丙"}]'),
+        ("yaml", 'quotes_file: q.txt\nquotes: ["乙", {text: "丙"}]'),
         (
             "json",
-            '{"token":"secret","quotes_file":"q.txt","quotes":["乙",{"text":"丙"}]}',
+            '{"quotes_file":"q.txt","quotes":["乙",{"text":"丙"}]}',
         ),
     ],
 )
@@ -35,30 +36,8 @@ def test_config_formats(tmp_path: Path, extension: str, content: str):
     config_path = tmp_path / f"config.{extension}"
     config_path.write_text(content, encoding="utf-8")
     (tmp_path / "q.txt").write_text("甲\n乙", encoding="utf-8")
-    config = load_config(config_path=config_path)
-    assert config.quotes == (Quote("甲"), Quote("乙"), Quote("丙"))
-    assert config.token == "secret"
-    assert load_config(config_path=config_path, token="override").token == "override"
-
-
-def test_explicit_sources_override_config(tmp_path: Path):
-    (tmp_path / "from_config.txt").write_text("configured", encoding="utf-8")
-    explicit = tmp_path / "explicit.txt"
-    explicit.write_text("explicit", encoding="utf-8")
-    subtitle = tmp_path / "from_config.srt"
-    subtitle.write_text(
-        "1\n00:00:00,000 --> 00:00:01,000\nConfigured subtitle\n",
-        encoding="utf-8",
-    )
-    config_path = tmp_path / "config.toml"
-    config_path.write_text(
-        'quotes_file = "from_config.txt"\n'
-        'subtitles = ["from_config.srt"]\n'
-        'quotes = ["tail"]\n',
-        encoding="utf-8",
-    )
-    config = load_config(config_path=config_path, quotes_file=explicit, subtitles=[])
-    assert config.quotes == (Quote("explicit"), Quote("tail"))
+    catalog = load_catalog(config_path=config_path)
+    assert catalog.quotes == (Quote("甲"), Quote("乙"), Quote("丙"))
 
 
 def test_relative_local_audio(tmp_path: Path):
@@ -68,8 +47,9 @@ def test_relative_local_audio(tmp_path: Path):
     clip.write_bytes(b"ogg")
     path = tmp_path / "config.toml"
     path.write_text('quotes = [{text = "晚安", audio = "clips/night.ogg"}]')
-    config = load_config(config_path=path)
-    assert config.quotes == (Quote("晚安", clip.resolve(), "voice"),)
+    catalog = load_catalog(config_path=path)
+    assert catalog.quotes == (Quote("晚安", clip.resolve(), "voice"),)
+    assert catalog.cache_path == tmp_path / "subquote-bot.sqlite3"
 
 
 def test_audio_mode_inference_and_validation(tmp_path: Path):
@@ -78,32 +58,31 @@ def test_audio_mode_inference_and_validation(tmp_path: Path):
     ogg.write_bytes(b"ogg")
     mp3.write_bytes(b"mp3")
 
+    data = {
+        "url_prefix": "https://example.org/clips",
+        "quotes": [
+            {"text": "Voice local", "audio": str(ogg)},
+            {"text": "Audio local", "audio": str(mp3)},
+            {"text": "Voice remote", "audio": "a.ogg"},
+            {"text": "Audio remote", "audio": "b.mp3"},
+        ],
+    }
     path = tmp_path / "config.json"
-    path.write_text(
-        json.dumps(
-            {
-                "url_prefix": "https://example.org/clips",
-                "quotes": [
-                    {"text": "Voice local", "audio": str(ogg)},
-                    {"text": "Audio local", "audio": str(mp3)},
-                    {"text": "Voice remote", "audio": "a.ogg"},
-                    {"text": "Audio remote", "audio": "b.mp3"},
-                ],
-            }
-        )
-    )
-    config = load_config(config_path=path)
-    assert config.quotes == (
+    path.write_text(json.dumps(data), encoding="utf-8")
+    catalog = load_catalog(config_path=path)
+    assert catalog.quotes == (
         Quote("Voice local", ogg, "voice"),
         Quote("Audio local", mp3, "audio"),
         Quote("Voice remote", "https://example.org/clips/a.ogg", "voice"),
         Quote("Audio remote", "https://example.org/clips/b.mp3", "audio"),
     )
 
+    path.write_text(json.dumps({**data, "audio_mode": "voice"}), encoding="utf-8")
     with pytest.raises(ValueError, match=r"\.ogg"):
-        load_config(config_path=path, audio_mode="voice")
+        load_catalog(config_path=path)
+    path.write_text(json.dumps({**data, "audio_mode": "audio"}), encoding="utf-8")
     with pytest.raises(ValueError, match=r"\.mp3"):
-        load_config(config_path=path, audio_mode="audio")
+        load_catalog(config_path=path)
 
 
 @pytest.mark.parametrize(
@@ -127,14 +106,108 @@ def test_audio_mode_inference_and_validation(tmp_path: Path):
         ),
         ({"quotes": ["x"], "page_size": 51}, "page_size"),
         ({"quotes": ["x"], "unknown": 42}, "unknown"),
+        ({"quotes": ["x"], "token": "secret"}, "token"),
     ],
 )
 def test_invalid_config(tmp_path: Path, data: dict, message: str):
     path = tmp_path / "config.json"
-    path.write_text(json.dumps({"token": "secret", **data}))
+    path.write_text(json.dumps(data))
     with pytest.raises(ValueError, match=message) as error:
-        load_config(config_path=path)
+        load_catalog(config_path=path)
     assert "secret" not in str(error.value)
+
+
+def test_single_bot_token_env(tmp_path: Path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text('quotes = ["hello"]', encoding="utf-8")
+    monkeypatch.setenv("BOT_TOKEN", " secret-token ")
+    (bot,) = load_bot_configs(config_path=path)
+    assert bot.name == "config"
+    assert bot.token == "secret-token"
+    assert "secret-token" not in repr(bot)
+
+    monkeypatch.delenv("BOT_TOKEN")
+    with pytest.raises(ValueError, match="bot token"):
+        load_bot_configs(config_path=path)
+    (checked,) = load_bot_configs(config_path=path, require_tokens=False)
+    assert checked.token is None
+
+
+def test_service_config(tmp_path: Path, monkeypatch):
+    for name in ("alpha", "beta"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "catalog.json").write_text(
+            json.dumps({"quotes": [name]}), encoding="utf-8"
+        )
+    service = tmp_path / "bots.toml"
+    service.write_text(
+        "[bots.alpha]\n"
+        'catalog = "alpha/catalog.json"\n'
+        'token_env = "ALPHA_TOKEN"\n'
+        "\n"
+        "[bots.beta]\n"
+        'catalog = "beta/catalog.json"\n'
+        'token = "literal-token"\n'
+        "upload_chat_id = -1001\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ALPHA_TOKEN", " alpha-secret ")
+    configs = load_bot_configs(config_path=service)
+    assert [config.name for config in configs] == ["alpha", "beta"]
+    assert [config.token for config in configs] == ["alpha-secret", "literal-token"]
+    assert "alpha-secret" not in repr(configs[0])
+    assert configs[0].catalog.quotes == (Quote("alpha"),)
+    shared_cache = tmp_path / "subquote-bot.sqlite3"
+    assert configs[0].catalog.cache_path == shared_cache
+    assert configs[1].catalog.cache_path == shared_cache
+    assert configs[1].catalog.upload_chat_id == -1001
+
+    monkeypatch.delenv("ALPHA_TOKEN")
+    with pytest.raises(ValueError, match="ALPHA_TOKEN"):
+        load_bot_configs(config_path=service)
+    checked = load_bot_configs(config_path=service, require_tokens=False)
+    assert [config.token for config in checked] == [None, "literal-token"]
+
+
+def test_service_config_cannot_mix_single_bot_options(tmp_path: Path):
+    (tmp_path / "catalog.json").write_text('{"quotes": ["hi"]}', encoding="utf-8")
+    service = tmp_path / "bots.toml"
+    service.write_text(
+        '[bots.a]\ncatalog = "catalog.json"\ntoken = "x"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Single-bot options"):
+        load_bot_configs(config_path=service, token="other")
+
+
+def test_service_config_rejects_legacy_list(tmp_path: Path):
+    service = tmp_path / "bots.toml"
+    service.write_text(
+        '[[bots]]\nname = "a"\ncatalog = "catalog.json"\ntoken = "x"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"\[bots\.name\]"):
+        load_bot_configs(config_path=service)
+
+
+def test_service_config_validates_names_and_hides_token(tmp_path: Path):
+    service = tmp_path / "bots.toml"
+    service.write_text(
+        '[bots.a]\ncatalog = "catalog.json"\ntoken = "top-secret"\nunknown = 1\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as error:
+        load_bot_configs(config_path=service)
+    assert "top-secret" not in str(error.value)
+
+    service.write_text(
+        '[bots."bad name"]\ncatalog = "catalog.json"\ntoken = "top-secret"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as error:
+        load_bot_configs(config_path=service)
+    assert "top-secret" not in str(error.value)
 
 
 def test_offline_check(tmp_path, monkeypatch, capsys):
@@ -146,3 +219,69 @@ def test_offline_check(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["subquote-bot", "--config", str(path), "--check"])
     main()
     assert "Quotes: 2, audio: 1" in capsys.readouterr().out
+
+
+def test_service_offline_check(tmp_path, monkeypatch, capsys):
+    (tmp_path / "a.json").write_text('{"quotes": ["a", "b"]}', encoding="utf-8")
+    (tmp_path / "b.json").write_text('{"quotes": ["c"]}', encoding="utf-8")
+    service = tmp_path / "bots.toml"
+    service.write_text(
+        '[bots.alpha]\ncatalog = "a.json"\ntoken_env = "MISSING_TOKEN"\n\n'
+        '[bots.beta]\ncatalog = "b.json"\ntoken_env = "OTHER_MISSING"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("MISSING_TOKEN", raising=False)
+    monkeypatch.delenv("OTHER_MISSING", raising=False)
+    main(["--config", str(service), "--check"])
+    output = capsys.readouterr().out
+    assert "alpha: Quotes: 2, audio: 0" in output
+    assert "beta: Quotes: 1, audio: 0" in output
+
+
+def test_single_bot_blank_token_is_missing(tmp_path: Path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text('quotes = ["hello"]', encoding="utf-8")
+    monkeypatch.setenv("BOT_TOKEN", "   ")
+
+    with pytest.raises(ValueError, match="bot token"):
+        load_bot_configs(config_path=path)
+    (checked,) = load_bot_configs(config_path=path, require_tokens=False)
+    assert checked.token is None
+
+    with pytest.raises(ValueError, match="bot token"):
+        load_bot_configs(config_path=path, token="   ")
+    (checked,) = load_bot_configs(config_path=path, token="   ", require_tokens=False)
+    assert checked.token is None
+
+
+def test_service_config_rejects_reserved_names_and_duplicate_tokens(tmp_path: Path):
+    (tmp_path / "catalog.json").write_text('{"quotes": ["hi"]}', encoding="utf-8")
+    service = tmp_path / "bots.toml"
+    service.write_text(
+        '[bots.".."]\ncatalog = "catalog.json"\ntoken = "top-secret"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"\.") as error:
+        load_bot_configs(config_path=service)
+    assert "top-secret" not in str(error.value)
+
+    service.write_text(
+        '[bots.alpha]\ncatalog = "catalog.json"\ntoken = "duplicate-secret"\n'
+        "\n"
+        '[bots.beta]\ncatalog = "catalog.json"\ntoken = "duplicate-secret"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="same token") as error:
+        load_bot_configs(config_path=service)
+    assert "duplicate-secret" not in str(error.value)
+
+
+def test_service_config_cannot_have_whitespace_only_name_variants(tmp_path: Path):
+    (tmp_path / "catalog.json").write_text('{"quotes": ["hi"]}', encoding="utf-8")
+    service = tmp_path / "bots.toml"
+    service.write_text(
+        '[bots." alpha "]\ncatalog = "catalog.json"\ntoken = "x"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        load_bot_configs(config_path=service)

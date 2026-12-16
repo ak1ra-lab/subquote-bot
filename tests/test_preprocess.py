@@ -12,7 +12,7 @@ import pytest
 
 from subquote_bot.bot import build_application
 from subquote_bot.cli import main
-from subquote_bot.config import Quote, load_config
+from subquote_bot.config import BotConfig, Quote, load_catalog
 from subquote_bot.preprocess import match_media, preprocess
 
 DIALOGUE_SRT = """\
@@ -125,11 +125,11 @@ def test_preprocess_default_voice(audio: Path, tmp_path: Path, monkeypatch):
     ]
     assert "secret" not in path.read_text()
     assert "-1009999999999" not in path.read_text()
-    config = load_config(config_path=path, token="test")
+    catalog = load_catalog(config_path=path)
     with pytest.raises(ValueError, match="upload_chat_id"):
-        build_application(config)
+        build_application(BotConfig("test", "test-token", catalog))
     clips = sorted((output / "clips").glob("*.ogg"))
-    assert config.quotes == (
+    assert catalog.quotes == (
         Quote("Le café est ouvert.", clips[0].resolve(), "voice"),
         Quote("もうすぐ 雨が降るよ。", clips[1].resolve(), "voice"),
     )
@@ -141,7 +141,7 @@ def test_preprocess_default_voice(audio: Path, tmp_path: Path, monkeypatch):
     # Moving the generated directory keeps relative paths working.
     relocated = tmp_path / "portable bundle"
     output.rename(relocated)
-    relocated_config = load_config(config_path=relocated / "config.json")
+    relocated_config = load_catalog(config_path=relocated / "config.json")
     assert relocated_config.quotes == (
         Quote(
             "Le café est ouvert.",
@@ -180,7 +180,7 @@ def test_preprocess_audio_mode_mp3(audio: Path, tmp_path: Path, monkeypatch):
     raw = json.loads(path.read_text(encoding="utf-8"))
     assert raw["audio_mode"] == "audio"
     clips = sorted((output / "clips").glob("*.mp3"))
-    config = load_config(config_path=path)
+    config = load_catalog(config_path=path)
     assert config.quotes == (
         Quote("Le café est ouvert.", clips[0], "audio"),
         Quote("もうすぐ 雨が降るよ。", clips[1], "audio"),
@@ -227,13 +227,21 @@ def test_preprocess_video_second_track_and_public_urls(audio: Path, tmp_path: Pa
         subtitles=ass,
         output=output,
         audio_track=1,
-        url_prefix="https://example.org/series",
     )
-    assert load_config(config_path=path).quotes == (
-        Quote("Доброе утро!", "https://example.org/series/000001.ogg", "voice"),
-        Quote("أهلاً بالعالم", "https://example.org/series/000002.ogg", "voice"),
+    assert load_catalog(config_path=path).quotes == (
+        Quote("Доброе утро!", (output / "clips/000001.ogg").resolve(), "voice"),
+        Quote("أهلاً بالعالم", (output / "clips/000002.ogg").resolve(), "voice"),
     )
     check_clip(output / "clips/000002.ogg", 0.8, 880)
+
+    # Hosting the clips later only requires adding url_prefix to the catalog.
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["url_prefix"] = "https://example.org/series/"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert load_catalog(config_path=path).quotes == (
+        Quote("Доброе утро!", "https://example.org/series/clips/000001.ogg", "voice"),
+        Quote("أهلاً بالعالم", "https://example.org/series/clips/000002.ogg", "voice"),
+    )
 
 
 def test_preprocess_lrc_with_bilingual_and_open_end(audio: Path, tmp_path: Path):
@@ -248,7 +256,7 @@ def test_preprocess_lrc_with_bilingual_and_open_end(audio: Path, tmp_path: Path)
     )
     output = tmp_path / "lrc-out"
     config_path = preprocess(subtitles=lrc, media=audio, output=output)
-    config = load_config(config_path=config_path)
+    config = load_catalog(config_path=config_path)
     clips = sorted((output / "clips").glob("*.ogg"))
     assert config.quotes == (
         Quote("First line 第一句", clips[0], "voice"),
@@ -273,7 +281,7 @@ def test_preprocess_multiple_subtitles_auto_match(tmp_path: Path):
 
     output = tmp_path / "combined"
     config_path = preprocess(subtitles=[sub1, sub2], output=output)
-    config = load_config(config_path=config_path)
+    config = load_catalog(config_path=config_path)
     clips = sorted((output / "clips").glob("*.ogg"))
     assert len(clips) == 2
     assert config.quotes == (
@@ -296,7 +304,7 @@ def test_preprocess_multiple_subtitles_auto_match(tmp_path: Path):
     config_path_2 = preprocess(
         subtitles=[moved1, moved2], media=media_dir, output=output_dir_match
     )
-    assert [q.text for q in load_config(config_path=config_path_2).quotes] == [
+    assert [q.text for q in load_catalog(config_path=config_path_2).quotes] == [
         "Episode one",
         "Episode two",
     ]
@@ -341,23 +349,18 @@ def test_out_of_range_leaves_no_partial_files(audio: Path, tmp_path: Path):
     assert not output.exists()
 
 
-def test_repeated_dialogue_and_saved_chat_id(audio: Path, tmp_path: Path):
+def test_repeated_dialogue_and_runtime_upload_chat_id(audio: Path, tmp_path: Path):
     path = tmp_path / "dialogue.srt"
     path.write_text(
         "1\n00:00:00,100 --> 00:00:00,400\nYes\n\n2\n00:00:01,100 --> 00:00:01,400\nYes"
     )
-    config = preprocess(
-        media=audio,
-        subtitles=path,
-        output=tmp_path / "output",
-        upload_chat_id="-1001234567890",
-    )
-    catalog = load_config(config_path=config)
-    assert catalog.upload_chat_id == "-1001234567890"
+    config = preprocess(media=audio, subtitles=path, output=tmp_path / "output")
+    catalog = load_catalog(config_path=config)
+    assert catalog.upload_chat_id is None
     assert [q.text for q in catalog.quotes] == ["Yes", "Yes"]
     assert catalog.quotes[0].audio != catalog.quotes[1].audio
     assert (
-        load_config(config_path=config, upload_chat_id="@newchat").upload_chat_id
+        load_catalog(config_path=config, upload_chat_id="@newchat").upload_chat_id
         == "@newchat"
     )
 
@@ -387,7 +390,7 @@ def test_preprocess_skips_invalid_time_ranges_and_filters_styles(
         )
     assert "skipping cue 1 with invalid time range" in caplog.text
     assert "skipping cue 3 with invalid time range" in caplog.text
-    config = load_config(config_path=config_path)
+    config = load_catalog(config_path=config_path)
     clips = sorted((output / "clips").glob("*.ogg"))
     assert len(clips) == 1
     assert config.quotes == (Quote("Valid line", clips[0], "voice"),)
@@ -442,7 +445,7 @@ def test_preprocess_missing_media_falls_back_to_text(
     assert not (output / "clips").exists()
     raw = json.loads((output / "config.json").read_text(encoding="utf-8"))
     assert raw == {"quotes": ["Pure text quote"]}
-    assert load_config(config_path=output / "config.json").quotes == (
+    assert load_catalog(config_path=output / "config.json").quotes == (
         Quote("Pure text quote"),
     )
 
@@ -469,7 +472,7 @@ def test_preprocess_mixed_media_and_text_only(tmp_path: Path, caplog):
     assert "No matching media file found" in caplog.text
     clips = sorted((output / "clips").glob("*.ogg"))
     assert len(clips) == 1
-    assert load_config(config_path=config_path).quotes == (
+    assert load_catalog(config_path=config_path).quotes == (
         Quote("Has audio", clips[0], "voice"),
         Quote("Text only"),
     )

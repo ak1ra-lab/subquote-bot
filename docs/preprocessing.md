@@ -8,9 +8,11 @@ or `.lrc` files (shell globs work) and merges all clips into one `config.json`.
 FFmpeg must be on `PATH`; voice mode needs `libopus` and audio mode needs
 `libmp3lame`.
 
-Preprocessing is fully offline: it never sends Telegram messages and does not
-write environment tokens into the generated catalog. The output directory must
-be new or empty.
+Preprocessing is fully offline: it never sends Telegram messages, and generated
+catalogs contain only quote and media settings (no tokens, upload chat IDs, or
+URL prefixes). Use the catalog directly with `BOT_TOKEN` or `--token` for a
+single bot, or reference it from a multi-bot service configuration. The output
+directory must be new or empty.
 
 ```bash
 # Auto-match media beside each subtitle and output .ogg voice clips
@@ -69,8 +71,8 @@ when subtitles and media live in separate directories. Missing paths, unmatched
 subtitles, or ambiguous matches are errors when `--media` is explicit. A single
 subtitle with a single media file pairs directly.
 
-ASS style filters work the same as when loading subtitles directly: use
-`--include-style` / `--exclude-style` (case-insensitive globs) to keep or skip
+Use `--include-style` / `--exclude-style` (case-insensitive globs, matching the
+catalog's `include_styles` / `exclude_styles` settings) to keep or skip ASS
 styles before extraction.
 
 ## Audio mode and track selection
@@ -83,25 +85,25 @@ styles before extraction.
 
 ## Local uploads or public URLs
 
-Without `--url-prefix`, generated config entries use relative paths such as
+Generated config entries always use relative paths such as
 `clips/000001.ogg` relative to `config.json`, so the whole output directory is
-portable and can be moved or mounted into a container.
+portable and can be moved or mounted into a container. Text-only outputs still
+write `config.json` with plain quote strings and no `clips/` directory.
 
-Local clips need an upload chat at runtime. Save it with
-`--upload-chat-id` during preprocessing, or pass it when starting the bot via
-`--upload-chat-id` or `UPLOAD_CHAT_ID` (precedence: `--upload-chat-id` >
-`UPLOAD_CHAT_ID` > config `upload_chat_id`). The first startup uploads each clip
-to that chat and caches its Telegram `file_id`; see
-[Local uploads](configuration.md#local-uploads) for chat requirements and cache
-behavior.
+Local clips need an upload chat at runtime. Pass it when starting a single bot
+via `--upload-chat-id` or `UPLOAD_CHAT_ID` (precedence: `--upload-chat-id` >
+`UPLOAD_CHAT_ID` > catalog `upload_chat_id`), or save `upload_chat_id` in the
+catalog. In a multi-bot service configuration, set `upload_chat_id` on the bot
+entry. The first startup uploads each clip to that chat and caches its Telegram
+`file_id`; see [Local uploads](configuration.md#local-uploads) for chat
+requirements and cache behavior.
 
 ```bash
 uv run subquote-bot --config config/series/config.json --upload-chat-id -1001234567890
 ```
 
-To host clips yourself, pass
-`--url-prefix https://media.example.org/episode01/` instead. Generated entries
-then use relative filenames such as `000001.ogg`, resolved under that prefix.
-Publish only the files inside `clips/` at that URL and keep `config.json` local.
-The `--upload-chat-id` and `--url-prefix` options are mutually exclusive during
-preprocessing.
+To host clips yourself later, add `url_prefix = "https://media.example.org/episode01/"`
+to the catalog. Entries such as `clips/000001.ogg` then resolve to
+`https://media.example.org/episode01/clips/000001.ogg`. Publish the output
+directory with its `clips/` subdirectory under that URL and keep `config.json`
+local.

@@ -1,0 +1,33 @@
+# Managed by Ansible.
+[Unit]
+Description=Telegram inline quote bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ _subquote_bot_user }}
+Group={{ _subquote_bot_group }}
+WorkingDirectory={{ _subquote_bot_state_root }}
+ReadWritePaths={{ _subquote_bot_state_root }}
+ExecStart={{ _subquote_bot_venv_dir }}/bin/subquote-bot run --config {{ _subquote_bot_state_root }}/bots.toml
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

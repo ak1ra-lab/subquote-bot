@@ -355,3 +355,18 @@ examples/
 ## LLM
 .agents/plans/
 .agents/sessions/
+
+# Runtime data and local Ansible deployment files
+/config.toml
+/config.yaml
+/config.yml
+/config.json
+/quotes.txt
+
+catalog.sqlite3*
+subquote-bot.sqlite3*
+
+ansible/bots/
+ansible/host_vars/
+ansible/group_vars/
+ansible/inventory.yml

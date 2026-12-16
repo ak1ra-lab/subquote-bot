@@ -4,7 +4,7 @@
 
 `preprocess` 会为每条有效字幕切出一个语音或音频文件，并生成可直接运行的配置目录。它支持同时传入一个或多个 `.srt`、`.ass` 或 `.lrc` 文件（可配合 shell glob），并将所有切片合并输出到同一份 `config.json`。需要 PATH 中有 FFmpeg；语音条模式需要 `libopus`，音频卡片模式需要 `libmp3lame`。
 
-预处理完全离线：不会发送 Telegram 消息，也不会把环境变量中的 token 写入生成的配置。输出目录必须尚不存在或为空。
+预处理完全离线：不会发送 Telegram 消息，生成的目录文件只包含语录和媒体设置（不含 token、上传聊天 ID 或 URL 前缀）。单机器人可直接配合 `BOT_TOKEN` 或 `--token` 使用该目录，也可以在多机器人服务配置中引用它。输出目录必须尚不存在或为空。
 
 ```bash
 # 自动匹配每集字幕同目录下的媒体，输出 .ogg 语音条
@@ -43,7 +43,7 @@ uv run subquote-bot --config config/series/config.json --check
 
 字幕和媒体分目录存放时，可把 `--media` 设为媒体所在目录或文件列表，显式传入时要求每个字幕都能匹配。路径不存在、字幕未匹配或候选冲突都会报错。单个字幕配单个媒体文件时会直接配对。
 
-ASS 样式过滤与直接加载字幕一致：预处理前可用 `--include-style` / `--exclude-style`（大小写不敏感通配符）保留或跳过指定样式。
+预处理前可用 `--include-style` / `--exclude-style`（大小写不敏感通配符，与配置中的 `include_styles` / `exclude_styles` 一致）保留或跳过指定 ASS 样式。
 
 ## 音频模式与音轨选择
 
@@ -53,12 +53,12 @@ ASS 样式过滤与直接加载字幕一致：预处理前可用 `--include-styl
 
 ## 本地上传与公开外链
 
-不传 `--url-prefix` 时，生成的配置使用相对于 `config.json` 的路径（如 `clips/000001.ogg`），整个输出目录可直接打包移动或挂载到容器中。
+生成的配置始终使用相对于 `config.json` 的路径（如 `clips/000001.ogg`），整个输出目录可直接打包移动或挂载到容器中。只有纯文本时仍会写出包含纯字符串语录的 `config.json`，不创建 `clips/` 目录。
 
-本地切片启动时需要上传聊天。可以在预处理时用 `--upload-chat-id` 写入配置，也可以在启动时通过 `--upload-chat-id` 或环境变量 `UPLOAD_CHAT_ID` 传入（优先级：`--upload-chat-id` > `UPLOAD_CHAT_ID` > 配置中的 `upload_chat_id`）。首次启动会逐条上传切片并缓存 Telegram `file_id`；聊天要求和缓存行为见[配置](configuration.md)中的本地上传部分。
+本地切片启动时需要上传聊天。单机器人可在启动时通过 `--upload-chat-id` 或环境变量 `UPLOAD_CHAT_ID` 传入（优先级：`--upload-chat-id` > `UPLOAD_CHAT_ID` > 配置中的 `upload_chat_id`），也可以在配置中保存 `upload_chat_id`。多机器人服务配置中，在机器人条目上设置 `upload_chat_id`。首次启动会逐条上传切片并缓存 Telegram `file_id`；聊天要求和缓存行为见[配置](configuration.md)中的本地上传部分。
 
 ```bash
 uv run subquote-bot --config config/series/config.json --upload-chat-id -1001234567890
 ```
 
-如需自行托管切片，请改用 `--url-prefix https://media.example.org/episode01/`。生成的条目会使用 `000001.ogg` 这样的相对文件名，并按该前缀解析。只需把 `clips/` 目录中的文件发布到这个地址下，`config.json` 保留在本地即可。预处理时 `--upload-chat-id` 和 `--url-prefix` 互斥。
+如需自行托管切片，后续在配置中加上 `url_prefix = "https://media.example.org/episode01/"` 即可。`clips/000001.ogg` 这样的条目会解析为 `https://media.example.org/episode01/clips/000001.ogg`。将输出目录连同 `clips/` 子目录发布到该地址下，`config.json` 保留在本地即可。
