@@ -1,0 +1,23 @@
+# Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
+_commit: v0.1.0-8-gc0a9e80
+_src_path: https://github.com/ak1ra-lab/copier-pyproject.git
+author_email: git@ak1ra.xyz
+author_name: ak1ra
+copyright_date: '2026'
+copyright_holder: ak1ra
+copyright_license: GPL-3.0-only
+default_branch: main
+docs_hosting: custom-url
+docs_site_url: https://github.com/ak1ra-lab/subquote-bot/tree/main/docs/
+project_description: Telegram inline bot for subtitle, text, and audio quotes
+project_kind: service
+project_name: subquote-bot
+python_min_version: '3.11'
+python_package_command_line_name: subquote-bot
+python_package_distribution_name: subquote-bot
+python_package_import_name: subquote_bot
+repository_name: subquote-bot
+repository_namespace: ak1ra-lab
+repository_provider_kind: github
+requires_python: '>=3.11'
+with_ansible: false

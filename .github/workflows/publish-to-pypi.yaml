@@ -1,0 +1,46 @@
+---
+name: publish-to-pypi
+
+on:
+  workflow_dispatch: ~
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+jobs:
+  build-n-push:
+    name: upload release to PyPI
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/subquote-bot/
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          enable-cache: false
+
+      - name: Install the project
+        run: uv sync --locked --group dev
+
+      - name: Run tests
+        run: uv run pytest -v tests/
+
+      - name: Build a binary wheel and a source tarball
+        run: uv build -v
+
+      - name: Publish package distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
