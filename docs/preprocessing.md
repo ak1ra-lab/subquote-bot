@@ -174,6 +174,19 @@ accepts the catalog directory, its `config.json`, or `catalog.sqlite3` directly:
 # Show per-work source, quote, and audio counts
 uv run subquote-bot catalog stats --catalog config/anime
 
+# List each imported subtitle with counts and metadata to verify an import
+uv run subquote-bot catalog sources --catalog config/anime
+uv run subquote-bot catalog sources --catalog config/anime --work "Show A"
+
+# Verify database integrity, FTS index, counts, and local clip files/digests
+uv run subquote-bot catalog verify --catalog config/anime
+
+# Export everything or one work/source as JSON or a readable plain-text report
+uv run subquote-bot catalog export --catalog config/anime --format txt --output anime.txt
+uv run subquote-bot catalog export --catalog config/anime --work "Show A" --output show-a.json
+uv run subquote-bot catalog export --catalog config/anime --format jsonl --output quotes.jsonl
+uv run subquote-bot catalog export --catalog config/anime --source "ep01.ass" --format txt
+
 # Remove one work (or pass --source "<subtitle_filename>" for one subtitle)
 uv run subquote-bot catalog remove --catalog config/anime --work "Old Show"
 
@@ -181,6 +194,26 @@ uv run subquote-bot catalog remove --catalog config/anime --work "Old Show"
 uv run subquote-bot catalog gc --catalog config/anime --dry-run
 uv run subquote-bot catalog gc --catalog config/anime --vacuum
 ```
+
+`catalog sources` prints one line per imported subtitle (work, episode, media
+name, audio mode, quote/audio counts, and update time), which is the quickest
+way to confirm what was imported without opening SQLite directly.
+
+`catalog verify` checks SQLite and FTS5 integrity, source `quote_count`
+consistency, orphan quotes, missing local clip files, and clip SHA-256 digest
+mismatches; remote URLs are skipped. It prints every issue and exits with status
+1 when verification fails.
+
+`catalog export` writes to stdout by default. If `--format` is omitted, the
+format is inferred from `--output` (`.json`, `.jsonl`/`.ndjson`, or `.txt`), defaulting to plain text
+for stdout. JSON exports include `schema_version`, `totals`, source metadata,
+and every quote field (including timestamps and audio paths). JSONL exports one
+`{"source": ..., "quote": ...}` object per line for streaming or scripted
+processing. Plain-text exports include totals, `=== Work: ... ===` and
+`Source: ...` headers with source metadata, numbered quote lines with
+episode/timestamp prefixes, and audio paths. Exports are intended for
+inspection, backups, or scripting rather than round-tripping; use
+`preprocess --manifest` for reproducible rebuilds.
 
 Replacing or removing a source does not immediately delete files under `clips/`
 so shared hashes and live bots are never disrupted; run `catalog gc` whenever

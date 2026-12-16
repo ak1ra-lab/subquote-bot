@@ -122,6 +122,19 @@ include_styles = [] # 显式覆盖顶层默认值，保留全部样式
 # 按作品汇总剧集数、语录数和音频数
 uv run subquote-bot catalog stats --catalog config/anime
 
+# 列出每个已导入字幕的来源、计数与元数据，快速确认导入情况
+uv run subquote-bot catalog sources --catalog config/anime
+uv run subquote-bot catalog sources --catalog config/anime --work "番剧 A"
+
+# 校验数据库完整性、FTS 索引、计数与本地切片文件/摘要
+uv run subquote-bot catalog verify --catalog config/anime
+
+# 导出全部或指定作品/来源为 JSON 或可读纯文本报告
+uv run subquote-bot catalog export --catalog config/anime --format txt --output anime.txt
+uv run subquote-bot catalog export --catalog config/anime --work "番剧 A" --output show-a.json
+uv run subquote-bot catalog export --catalog config/anime --format jsonl --output quotes.jsonl
+uv run subquote-bot catalog export --catalog config/anime --source "ep01.ass" --format txt
+
 # 删除整部作品（或用 --source "<字幕文件名>" 删除单集字幕）
 uv run subquote-bot catalog remove --catalog config/anime --work "旧番"
 
@@ -129,6 +142,12 @@ uv run subquote-bot catalog remove --catalog config/anime --work "旧番"
 uv run subquote-bot catalog gc --catalog config/anime --dry-run
 uv run subquote-bot catalog gc --catalog config/anime --vacuum
 ```
+
+`catalog sources` 会为每个已导入字幕输出一行（作品、集数、媒体文件名、音频模式、语录/音频计数与更新时间），无需直接打开 SQLite 即可最快确认导入结果。
+
+`catalog verify` 会校验 SQLite 与 FTS5 索引完整性、来源 `quote_count` 是否与实际语录数一致、孤儿语录、缺失的本地切片文件以及切片 SHA-256 摘要是否匹配；远程 URL 会跳过。校验失败时会列出全部问题并以状态码 1 退出。
+
+`catalog export` 默认输出到标准输出。省略 `--format` 时会根据 `--output` 扩展名（`.json`、`.jsonl`/`.ndjson` 或 `.txt`）推断格式，没有扩展名或输出到标准输出时默认为纯文本。JSON 导出包含 `schema_version`、`totals`、来源元数据以及每条语录的全部字段（包括时间戳和音频路径）；JSONL 每行输出一个 `{"source": ..., "quote": ...}` 对象，便于流式或脚本处理；纯文本导出包含总计、`=== Work: ... ===` 与 `Source: ...` 来源信息头、带集数/时间前缀的编号台词行以及音频路径。导出用于查看、备份或脚本处理，并非可直接重新导入的清单；可复现重建请使用 `preprocess --manifest`。
 
 更新或删除字幕来源时不会即时删除 `clips/` 下的文件，以免影响共享哈希或正在运行的机器人；需要回收磁盘空间时显式执行 `catalog gc` 即可。
 

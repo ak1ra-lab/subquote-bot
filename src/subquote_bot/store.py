@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import random
 import sqlite3
 import threading
@@ -135,10 +136,66 @@ class WorkStats:
 
 
 @dataclass(frozen=True)
+class SourceSummary:
+    subtitle_name: str
+    work: str | None
+    episode: str | None
+    media_name: str | None
+    audio_mode: str | None
+    quote_count: int
+    audio_count: int
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class ExportQuote:
+    cue_index: int
+    text: str
+    work: str | None
+    episode: str | None
+    timestamp: str | None
+    start_ms: int | None
+    end_ms: int | None
+    audio_path: str | None
+    audio_digest: str | None
+    audio_mode: str | None
+    search_text: str
+
+
+@dataclass(frozen=True)
+class ExportSource:
+    subtitle_name: str
+    subtitle_sha256: str
+    media_name: str | None
+    media_fingerprint: str | None
+    audio_track: int | None
+    audio_mode: str | None
+    params_hash: str
+    work: str | None
+    episode: str | None
+    quote_count: int
+    updated_at: str
+    quotes: tuple[ExportQuote, ...]
+
+
+@dataclass(frozen=True)
 class CatalogGCResult:
     orphan_files: int
     orphan_bytes: int
     deleted: bool
+
+
+@dataclass(frozen=True)
+class CatalogVerifyResult:
+    source_count: int
+    quote_count: int
+    audio_count: int
+    checked_clips: int
+    issues: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.issues
 
 
 class QuoteStore(Protocol):
@@ -150,11 +207,19 @@ class QuoteStore(Protocol):
 
     def random_sample(self, limit: int) -> list[IndexedQuote]: ...
 
+    def random_match(self, query: str) -> IndexedQuote | None: ...
+
+    def work_stats(self) -> list[WorkStats]: ...
+
     def search(
         self, query: str, offset: str, limit: int
     ) -> tuple[list[IndexedQuote], str]: ...
 
     def close(self) -> None: ...
+
+
+def _work_sort_key(work: str | None) -> tuple[int, str]:
+    return (1, "") if work is None else (0, work.casefold())
 
 
 def _configure_connection(conn: sqlite3.Connection, *, read_only: bool) -> None:
@@ -397,6 +462,148 @@ def list_work_stats(conn: sqlite3.Connection) -> list[WorkStats]:
     ]
 
 
+def list_source_summaries(
+    conn: sqlite3.Connection, *, work: str | None = None
+) -> list[SourceSummary]:
+    where = ""
+    params: list[object] = []
+    if work is not None:
+        where = "WHERE s.work = ?"
+        params.append(work)
+    rows = conn.execute(
+        f"""
+        SELECT s.subtitle_name,
+               s.work,
+               s.episode,
+               s.media_name,
+               s.audio_mode,
+               COUNT(q.id),
+               COALESCE(
+                   SUM(CASE WHEN q.audio_path IS NOT NULL THEN 1 ELSE 0 END), 0
+               ),
+               s.updated_at
+        FROM sources s
+        LEFT JOIN quotes q ON q.source_id = s.id
+        {where}
+        GROUP BY s.id
+        ORDER BY CASE WHEN s.work IS NULL THEN 1 ELSE 0 END,
+                 s.work COLLATE NOCASE,
+                 s.subtitle_name COLLATE NOCASE
+        """,
+        params,
+    ).fetchall()
+    return [
+        SourceSummary(
+            subtitle_name=str(subtitle_name),
+            work=str(work_name) if work_name is not None else None,
+            episode=str(episode) if episode is not None else None,
+            media_name=str(media_name) if media_name is not None else None,
+            audio_mode=str(audio_mode) if audio_mode is not None else None,
+            quote_count=int(quote_count or 0),
+            audio_count=int(audio_count or 0),
+            updated_at=str(updated_at),
+        )
+        for (
+            subtitle_name,
+            work_name,
+            episode,
+            media_name,
+            audio_mode,
+            quote_count,
+            audio_count,
+            updated_at,
+        ) in rows
+    ]
+
+
+def export_catalog_sources(
+    conn: sqlite3.Connection,
+    *,
+    work: str | None = None,
+    subtitle_name: str | None = None,
+) -> list[ExportSource]:
+    if work is not None and subtitle_name is not None:
+        raise ValueError("Provide at most one of work or subtitle_name")
+    clauses: list[str] = []
+    params: list[object] = []
+    if work is not None:
+        clauses.append("s.work = ?")
+        params.append(work)
+    if subtitle_name is not None:
+        clauses.append("s.subtitle_name = ?")
+        params.append(subtitle_name)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    ordering = (
+        "CASE WHEN s.work IS NULL THEN 1 ELSE 0 END, "
+        "s.work COLLATE NOCASE, s.subtitle_name COLLATE NOCASE"
+    )
+    source_rows = conn.execute(
+        f"""
+        SELECT s.id, s.subtitle_name, s.subtitle_sha256, s.media_name,
+               s.media_fingerprint, s.audio_track, s.audio_mode, s.params_hash,
+               s.work, s.episode, s.quote_count, s.updated_at
+        FROM sources s
+        {where}
+        ORDER BY {ordering}
+        """,
+        params,
+    ).fetchall()
+    if not source_rows:
+        return []
+
+    quote_rows = conn.execute(
+        f"""
+        SELECT q.source_id, q.cue_index, q.text, q.work, q.episode,
+               q.timestamp, q.start_ms, q.end_ms, q.audio_path,
+               q.audio_digest, q.audio_mode, q.search_text
+        FROM quotes q
+        JOIN sources s ON s.id = q.source_id
+        {where}
+        ORDER BY {ordering}, q.cue_index, q.id
+        """,
+        params,
+    ).fetchall()
+    grouped: dict[int, list[ExportQuote]] = {}
+    for row in quote_rows:
+        source_id = int(row[0])
+        grouped.setdefault(source_id, []).append(
+            ExportQuote(
+                cue_index=int(row[1]),
+                text=str(row[2]),
+                work=str(row[3]) if row[3] is not None else None,
+                episode=str(row[4]) if row[4] is not None else None,
+                timestamp=str(row[5]) if row[5] is not None else None,
+                start_ms=int(row[6]) if row[6] is not None else None,
+                end_ms=int(row[7]) if row[7] is not None else None,
+                audio_path=str(row[8]) if row[8] is not None else None,
+                audio_digest=str(row[9]) if row[9] is not None else None,
+                audio_mode=str(row[10]) if row[10] is not None else None,
+                search_text=str(row[11]),
+            )
+        )
+
+    export_sources: list[ExportSource] = []
+    for row in source_rows:
+        source_id = int(row[0])
+        export_sources.append(
+            ExportSource(
+                subtitle_name=str(row[1]),
+                subtitle_sha256=str(row[2]),
+                media_name=str(row[3]) if row[3] is not None else None,
+                media_fingerprint=str(row[4]) if row[4] is not None else None,
+                audio_track=int(row[5]) if row[5] is not None else None,
+                audio_mode=str(row[6]) if row[6] is not None else None,
+                params_hash=str(row[7]),
+                work=str(row[8]) if row[8] is not None else None,
+                episode=str(row[9]) if row[9] is not None else None,
+                quote_count=int(row[10]),
+                updated_at=str(row[11]),
+                quotes=tuple(grouped.get(source_id, ())),
+            )
+        )
+    return export_sources
+
+
 def remove_sources(
     conn: sqlite3.Connection,
     *,
@@ -549,6 +756,133 @@ def gc_catalog_clips(
     )
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_catalog(conn: sqlite3.Connection, *, base_dir: Path) -> CatalogVerifyResult:
+    """Check database integrity, FTS index, source counts, and local clip files."""
+    issues: list[str] = []
+    source_count = int(conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0])
+    totals = conn.execute(
+        "SELECT COUNT(*), "
+        "COALESCE(SUM(CASE WHEN audio_path IS NOT NULL THEN 1 ELSE 0 END), 0) "
+        "FROM quotes"
+    ).fetchone()
+    quote_count = int(totals[0] or 0)
+    audio_count = int(totals[1] or 0)
+
+    integrity_rows = conn.execute("PRAGMA integrity_check").fetchall()
+    integrity = [str(row[0]) for row in integrity_rows]
+    if integrity != ["ok"]:
+        issues.append("SQLite integrity check failed: " + "; ".join(integrity))
+
+    try:
+        conn.execute("INSERT INTO quotes_fts(quotes_fts) VALUES ('integrity-check')")
+    except sqlite3.DatabaseError as exc:
+        issues.append(f"FTS5 integrity check failed: {exc}")
+    finally:
+        if conn.in_transaction:
+            conn.rollback()
+
+    mismatch_rows = conn.execute(
+        """
+        SELECT s.subtitle_name, s.quote_count, COUNT(q.id)
+        FROM sources s
+        LEFT JOIN quotes q ON q.source_id = s.id
+        GROUP BY s.id
+        HAVING s.quote_count != COUNT(q.id)
+        ORDER BY s.subtitle_name COLLATE NOCASE
+        """
+    ).fetchall()
+    for subtitle_name, recorded, actual in mismatch_rows:
+        issues.append(
+            f"quote_count mismatch for {subtitle_name}: "
+            f"recorded {int(recorded)}, actual {int(actual)}"
+        )
+
+    orphan_quotes = int(
+        conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM quotes q
+            LEFT JOIN sources s ON s.id = q.source_id
+            WHERE s.id IS NULL
+            """
+        ).fetchone()[0]
+    )
+    if orphan_quotes:
+        issues.append(f"{orphan_quotes} quote(s) reference missing sources")
+
+    clip_rows = conn.execute(
+        """
+        SELECT s.subtitle_name, q.cue_index, q.audio_path, q.audio_digest
+        FROM quotes q
+        LEFT JOIN sources s ON s.id = q.source_id
+        WHERE q.audio_path IS NOT NULL
+        ORDER BY q.id
+        """
+    ).fetchall()
+    clip_paths: set[Path] = set()
+    clip_digests: dict[Path, str] = {}
+    reported_paths: set[Path] = set()
+    reported_mismatches: set[tuple[Path, str, str]] = set()
+    for subtitle_name, cue_index, audio_path_value, audio_digest_value in clip_rows:
+        audio_path = str(audio_path_value)
+        if urlsplit(audio_path).scheme in {"http", "https"}:
+            continue
+        path = Path(audio_path)
+        resolved = path.resolve() if path.is_absolute() else (base_dir / path).resolve()
+        clip_paths.add(resolved)
+        source_label = (
+            f"{subtitle_name} cue {cue_index}"
+            if subtitle_name is not None
+            else f"cue {cue_index}"
+        )
+        if resolved not in clip_digests:
+            if resolved in reported_paths:
+                continue
+            if not resolved.is_file():
+                reported_paths.add(resolved)
+                issues.append(
+                    f"missing clip {audio_path} (referenced by {source_label})"
+                )
+                continue
+            try:
+                clip_digests[resolved] = _file_sha256(resolved)
+            except OSError as exc:
+                reported_paths.add(resolved)
+                issues.append(
+                    f"unreadable clip {audio_path}: {exc} "
+                    f"(referenced by {source_label})"
+                )
+                continue
+        expected = str(audio_digest_value) if audio_digest_value is not None else None
+        if expected is not None:
+            actual_digest = clip_digests[resolved]
+            if actual_digest != expected:
+                mismatch_key = (resolved, expected, actual_digest)
+                if mismatch_key not in reported_mismatches:
+                    reported_mismatches.add(mismatch_key)
+                    issues.append(
+                        f"audio digest mismatch for {audio_path} "
+                        f"({source_label}): recorded {expected}, "
+                        f"actual {actual_digest}"
+                    )
+
+    return CatalogVerifyResult(
+        source_count=source_count,
+        quote_count=quote_count,
+        audio_count=audio_count,
+        checked_clips=len(clip_paths),
+        issues=tuple(issues),
+    )
+
+
 def _fts_quote(term: str) -> str:
     return '"' + term.replace('"', '""') + '"'
 
@@ -615,6 +949,35 @@ class MemoryQuoteStore:
             return []
         sample = random.sample(self._entries, min(limit, len(self._entries)))
         return [entry for _, entry in sample]
+
+    def random_match(self, query: str) -> IndexedQuote | None:
+        terms = list(dict.fromkeys(search_key(query).split()))
+        if not terms:
+            sample = self.random_sample(1)
+            return sample[0] if sample else None
+        matches = [
+            entry for key, entry in self._entries if all(term in key for term in terms)
+        ]
+        return random.choice(matches) if matches else None
+
+    def work_stats(self) -> list[WorkStats]:
+        grouped: dict[str | None, list[int]] = {}
+        for _, entry in self._entries:
+            counts = grouped.setdefault(entry.quote.work, [0, 0])
+            counts[0] += 1
+            if entry.quote.audio is not None:
+                counts[1] += 1
+        return [
+            WorkStats(
+                work=work,
+                source_count=0,
+                quote_count=counts[0],
+                audio_count=counts[1],
+            )
+            for work, counts in sorted(
+                grouped.items(), key=lambda item: _work_sort_key(item[0])
+            )
+        ]
 
     def search(
         self, query: str, offset: str, limit: int
@@ -755,6 +1118,10 @@ class SqliteQuoteStore:
                 """
             ).fetchone()
             return row is not None
+
+    def work_stats(self) -> list[WorkStats]:
+        with self._lock:
+            return list_work_stats(self._conn)
 
     def random_sample(self, limit: int) -> list[IndexedQuote]:
         if limit <= 0:
@@ -898,6 +1265,39 @@ class SqliteQuoteStore:
         next_offset = str(page_rows[-1][0]) if has_more and page_rows else ""
         return [self._row_to_indexed(row) for row in page_rows], next_offset
 
+    def random_match(self, query: str) -> IndexedQuote | None:
+        terms = list(dict.fromkeys(search_key(query).split()))
+        if not terms:
+            sample = self.random_sample(1)
+            return sample[0] if sample else None
+
+        long_terms = [term for term in terms if len(term) >= 3]
+        instr_clauses = " AND ".join("instr(q.search_text, ?) > 0" for _ in terms)
+        with self._lock:
+            if long_terms:
+                match_expr = " ".join(_fts_quote(term) for term in long_terms)
+                sql = (
+                    "SELECT q.id, q.text, q.work, q.episode, q.timestamp, "
+                    "       q.audio_path, q.audio_digest, q.audio_mode "
+                    "FROM quotes_fts "
+                    "JOIN quotes q ON q.id = quotes_fts.rowid "
+                    "WHERE quotes_fts MATCH ? "
+                    f"  AND {instr_clauses} "
+                    "ORDER BY RANDOM() LIMIT 1"
+                )
+                params: list[object] = [match_expr, *terms]
+            else:
+                sql = (
+                    "SELECT q.id, q.text, q.work, q.episode, q.timestamp, "
+                    "       q.audio_path, q.audio_digest, q.audio_mode "
+                    "FROM quotes q "
+                    f"WHERE {instr_clauses} "
+                    "ORDER BY RANDOM() LIMIT 1"
+                )
+                params = [*terms]
+            row = self._conn.execute(sql, params).fetchone()
+        return self._row_to_indexed(row) if row is not None else None
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -918,6 +1318,39 @@ class CompositeQuoteStore:
 
     def has_local_audio(self) -> bool:
         return self._memory.has_local_audio() or self._sqlite.has_local_audio()
+
+    def work_stats(self) -> list[WorkStats]:
+        merged: dict[str | None, list[int]] = {}
+        for item in (*self._memory.work_stats(), *self._sqlite.work_stats()):
+            counts = merged.setdefault(item.work, [0, 0, 0])
+            counts[0] += item.source_count
+            counts[1] += item.quote_count
+            counts[2] += item.audio_count
+        return [
+            WorkStats(
+                work=work,
+                source_count=counts[0],
+                quote_count=counts[1],
+                audio_count=counts[2],
+            )
+            for work, counts in sorted(
+                merged.items(), key=lambda item: _work_sort_key(item[0])
+            )
+        ]
+
+    def random_match(self, query: str) -> IndexedQuote | None:
+        if not search_key(query).split():
+            sample = self.random_sample(1)
+            return sample[0] if sample else None
+        candidates = [
+            item
+            for item in (
+                self._memory.random_match(query),
+                self._sqlite.random_match(query),
+            )
+            if item is not None
+        ]
+        return random.choice(candidates) if candidates else None
 
     def random_sample(self, limit: int) -> list[IndexedQuote]:
         mem_count = self._memory.count()

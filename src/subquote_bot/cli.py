@@ -1,15 +1,22 @@
 # PYTHON_ARGCOMPLETE_OK
 """Command line interface for subquote-bot."""
 
+from __future__ import annotations
+
 import argparse
+import json
 import logging
 import os
 import sqlite3
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from subquote_bot import __version__
+
+if TYPE_CHECKING:
+    from subquote_bot.store import ExportQuote, ExportSource
 
 
 class BotLogFormatter(logging.Formatter):
@@ -172,6 +179,52 @@ def create_parser() -> argparse.ArgumentParser:
         "stats", help="Show source, quote, and audio counts by work"
     )
     stats.add_argument(
+        "--catalog",
+        type=Path,
+        required=True,
+        help="Catalog directory, config file, or catalog.sqlite3 path",
+    )
+
+    sources = catalog_commands.add_parser(
+        "sources", help="List imported sources with quote and audio counts"
+    )
+    sources.add_argument(
+        "--catalog",
+        type=Path,
+        required=True,
+        help="Catalog directory, config file, or catalog.sqlite3 path",
+    )
+    sources.add_argument("--work", help="Only list sources for this work title")
+
+    export = catalog_commands.add_parser(
+        "export", help="Export catalog sources and quotes as JSON or plain text"
+    )
+    export.add_argument(
+        "--catalog",
+        type=Path,
+        required=True,
+        help="Catalog directory, config file, or catalog.sqlite3 path",
+    )
+    export_target = export.add_mutually_exclusive_group()
+    export_target.add_argument("--work", help="Only export sources for this work")
+    export_target.add_argument(
+        "--source", help="Only export a specific source by its subtitle filename"
+    )
+    export.add_argument(
+        "--format",
+        choices=("json", "jsonl", "txt"),
+        help="Output format (default: inferred from --output suffix, otherwise txt)",
+    )
+    export.add_argument(
+        "--output",
+        type=Path,
+        help="Write to this file instead of stdout (use - for stdout)",
+    )
+
+    verify = catalog_commands.add_parser(
+        "verify", help="Verify SQLite integrity, FTS index, and referenced clips"
+    )
+    verify.add_argument(
         "--catalog",
         type=Path,
         required=True,
@@ -349,16 +402,137 @@ def run_styles(args: argparse.Namespace) -> None:
             )
 
 
+def _quote_payload(quote: ExportQuote) -> dict[str, object]:
+    return {
+        "cue_index": quote.cue_index,
+        "text": quote.text,
+        "work": quote.work,
+        "episode": quote.episode,
+        "timestamp": quote.timestamp,
+        "start_ms": quote.start_ms,
+        "end_ms": quote.end_ms,
+        "audio_path": quote.audio_path,
+        "audio_digest": quote.audio_digest,
+        "audio_mode": quote.audio_mode,
+        "search_text": quote.search_text,
+    }
+
+
+def _source_payload(
+    source: ExportSource, *, include_quotes: bool = True
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "subtitle_name": source.subtitle_name,
+        "subtitle_sha256": source.subtitle_sha256,
+        "media_name": source.media_name,
+        "media_fingerprint": source.media_fingerprint,
+        "audio_track": source.audio_track,
+        "audio_mode": source.audio_mode,
+        "params_hash": source.params_hash,
+        "work": source.work,
+        "episode": source.episode,
+        "quote_count": source.quote_count,
+        "updated_at": source.updated_at,
+    }
+    if include_quotes:
+        payload["quotes"] = [_quote_payload(quote) for quote in source.quotes]
+    return payload
+
+
+def _export_payload(sources: Sequence[ExportSource]) -> dict[str, object]:
+    from subquote_bot.store import CATALOG_SCHEMA_VERSION
+
+    total_quotes = sum(len(source.quotes) for source in sources)
+    total_audio = sum(
+        1
+        for source in sources
+        for quote in source.quotes
+        if quote.audio_path is not None
+    )
+    return {
+        "schema_version": CATALOG_SCHEMA_VERSION,
+        "totals": {
+            "sources": len(sources),
+            "quotes": total_quotes,
+            "audio": total_audio,
+        },
+        "sources": [_source_payload(source) for source in sources],
+    }
+
+
+def _export_jsonl(sources: Sequence[ExportSource]) -> str:
+    lines: list[str] = []
+    for source in sources:
+        source_payload = _source_payload(source, include_quotes=False)
+        for quote in source.quotes:
+            record = {
+                "source": source_payload,
+                "quote": _quote_payload(quote),
+            }
+            lines.append(json.dumps(record, ensure_ascii=False))
+    return "".join(f"{line}\n" for line in lines)
+
+
+def _format_export_txt(sources: Sequence[ExportSource]) -> str:
+    total_quotes = sum(len(source.quotes) for source in sources)
+    total_audio = sum(
+        1
+        for source in sources
+        for quote in source.quotes
+        if quote.audio_path is not None
+    )
+    lines = [
+        f"Total: {len(sources)} sources, {total_quotes} quotes, {total_audio} audio"
+    ]
+    current_work: str | None = None
+    have_work = False
+    for source in sources:
+        if not have_work or source.work != current_work:
+            label = source.work if source.work is not None else "(untitled)"
+            lines.extend(["", f"=== Work: {label} ==="])
+            current_work = source.work
+            have_work = True
+        lines.append(f"Source: {source.subtitle_name}")
+        metadata: list[str] = []
+        if source.episode is not None:
+            metadata.append(f"episode: {source.episode}")
+        if source.media_name is not None:
+            metadata.append(f"media: {source.media_name}")
+        if source.audio_track is not None:
+            metadata.append(f"track: {source.audio_track}")
+        if source.audio_mode is not None:
+            metadata.append(f"mode: {source.audio_mode}")
+        metadata.append(f"updated: {source.updated_at}")
+        lines.append("  " + " | ".join(metadata))
+        audio_count = sum(1 for quote in source.quotes if quote.audio_path is not None)
+        lines.append(f"  quotes: {len(source.quotes)} (audio: {audio_count})")
+        if not source.quotes:
+            lines.append("  (no quotes)")
+            continue
+        for quote in source.quotes:
+            details = [value for value in (quote.episode, quote.timestamp) if value]
+            prefix = f"[{' '.join(details)}] " if details else ""
+            text = quote.text.replace("\n", "\n      ")
+            lines.append(f"  {quote.cue_index}. {prefix}{text}")
+            if quote.audio_path is not None:
+                mode = f" [{quote.audio_mode}]" if quote.audio_mode else ""
+                lines.append(f"     audio: {quote.audio_path}{mode}")
+    return "\n".join(lines) + "\n"
+
+
 def run_catalog(args: argparse.Namespace) -> None:
     from contextlib import closing
 
     from subquote_bot.store import (
+        export_catalog_sources,
         gc_catalog_clips,
         init_catalog_db,
+        list_source_summaries,
         list_work_stats,
         optimize_catalog_db,
         remove_sources,
         resolve_catalog_db,
+        verify_catalog,
     )
 
     db_path, base_dir = resolve_catalog_db(args.catalog)
@@ -381,6 +555,106 @@ def run_catalog(args: argparse.Namespace) -> None:
                 f"  {label}: {item.source_count} sources, "
                 f"{item.quote_count} quotes, {item.audio_count} audio"
             )
+        return
+
+    if args.catalog_command == "sources":
+        from subquote_bot.store import connect_catalog_db, inspect_catalog_db
+
+        inspect_catalog_db(db_path)
+        with closing(connect_catalog_db(db_path, read_only=True)) as conn:
+            summaries = list_source_summaries(conn, work=args.work)
+        if not summaries:
+            print("No matching sources found")
+            return
+        total_sources = len(summaries)
+        total_quotes = sum(item.quote_count for item in summaries)
+        total_audio = sum(item.audio_count for item in summaries)
+        print(
+            f"Total: {total_sources} sources, {total_quotes} quotes, "
+            f"{total_audio} audio"
+        )
+        for item in summaries:
+            label = item.work if item.work is not None else "(untitled)"
+            details: list[str] = []
+            if item.episode is not None:
+                details.append(f"episode {item.episode}")
+            if item.media_name is not None:
+                details.append(f"media {item.media_name}")
+            if item.audio_mode is not None:
+                details.append(item.audio_mode)
+            details.append(f"updated {item.updated_at}")
+            print(
+                f"  [{label}] {item.subtitle_name}: "
+                f"{item.quote_count} quotes, {item.audio_count} audio "
+                f"({', '.join(details)})"
+            )
+        return
+
+    if args.catalog_command == "export":
+        from unicodedata import normalize
+
+        from subquote_bot.store import connect_catalog_db, inspect_catalog_db
+
+        inspect_catalog_db(db_path)
+        with closing(connect_catalog_db(db_path, read_only=True)) as conn:
+            sources = export_catalog_sources(
+                conn,
+                work=args.work,
+                subtitle_name=(
+                    normalize("NFC", args.source) if args.source is not None else None
+                ),
+            )
+        if not sources:
+            raise ValueError("No matching sources found")
+        export_format = args.format
+        if export_format is None:
+            suffix = args.output.suffix.lower() if args.output is not None else ""
+            if suffix == ".json":
+                export_format = "json"
+            elif suffix in {".jsonl", ".ndjson"}:
+                export_format = "jsonl"
+            else:
+                export_format = "txt"
+        if export_format == "json":
+            payload = _export_payload(sources)
+            content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        elif export_format == "jsonl":
+            content = _export_jsonl(sources)
+        else:
+            content = _format_export_txt(sources)
+        total_quotes = sum(len(source.quotes) for source in sources)
+        total_audio = sum(
+            1
+            for source in sources
+            for quote in source.quotes
+            if quote.audio_path is not None
+        )
+        if args.output is not None and args.output != Path("-"):
+            args.output.write_text(content, encoding="utf-8")
+            print(
+                f"Exported {len(sources)} sources, {total_quotes} quotes "
+                f"({total_audio} audio) to {args.output}"
+            )
+        else:
+            sys.stdout.write(content)
+        return
+
+    if args.catalog_command == "verify":
+        from subquote_bot.store import connect_catalog_db, inspect_catalog_db
+
+        inspect_catalog_db(db_path)
+        with closing(connect_catalog_db(db_path, read_only=False)) as conn:
+            result = verify_catalog(conn, base_dir=base_dir)
+        print(
+            f"Checked {result.source_count} sources, {result.quote_count} quotes, "
+            f"{result.audio_count} audio, {result.checked_clips} local clips"
+        )
+        if result.issues:
+            for issue in result.issues:
+                print(f"  - {issue}")
+            print(f"Verification failed: {len(result.issues)} issue(s) found")
+            raise SystemExit(1)
+        print("OK: no issues found")
         return
 
     if args.catalog_command == "remove":

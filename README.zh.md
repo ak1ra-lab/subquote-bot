@@ -10,7 +10,8 @@
 
 - 支持 UTF-8 文本、SRT / ASS / LRC 字幕与歌词（默认自动检测编码并支持 ASS 样式过滤），以及 TOML / YAML / JSON 配置。
 - 搜索支持 Unicode 大小写折叠和 NFC 规范化，多关键词须全部匹配并分页显示。
-- 可按字幕时间轴用 FFmpeg 从本地媒体切出 Opus 语音条（`.ogg`，默认）或 MP3 音频（`.mp3`），以内容寻址分片与增量 SQLite FTS5 `catalog.sqlite3` 存储（支持按需懒上传及 `catalog stats`/`remove`/`gc` 管理），也可使用公开链接。
+- 可按字幕时间轴用 FFmpeg 从本地媒体切出 Opus 语音条（`.ogg`，默认）或 MP3 音频（`.mp3`），以内容寻址分片与增量 SQLite FTS5 `catalog.sqlite3` 存储，支持声明式 `--manifest` 构建、`styles` 样式预览与按需懒上传。
+- 使用 `catalog stats`、`sources`、`verify`、`export`（JSON / JSONL / 纯文本）、`remove` 与 `gc` 检查、校验、导出并清理语录库。
 - 支持单进程同时运行多个机器人并共享运行时与上传缓存，语录目录与凭据分离。
 
 ## 快速开始

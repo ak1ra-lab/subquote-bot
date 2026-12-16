@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 from contextlib import closing
@@ -10,15 +11,18 @@ from subquote_bot.config import Quote, format_quote_text, load_catalog, search_k
 from subquote_bot.store import (
     CATALOG_DB_FILENAME,
     QuoteInput,
+    export_catalog_sources,
     init_catalog_db,
     inspect_catalog_db,
     list_referenced_audio_paths,
+    list_source_summaries,
     list_work_stats,
     open_quote_store,
     optimize_catalog_db,
     prune_sources,
     remove_sources,
     replace_source_quotes,
+    verify_catalog,
 )
 
 
@@ -340,12 +344,204 @@ def test_catalog_db_validation_and_management_helpers(tmp_path: Path):
             "clips/bb/bbb.ogg",
         }
 
+        summaries = list_source_summaries(conn)
+        assert [
+            (
+                s.subtitle_name,
+                s.work,
+                s.episode,
+                s.media_name,
+                s.audio_mode,
+                s.quote_count,
+                s.audio_count,
+            )
+            for s in summaries
+        ] == [
+            ("Bocchi_ep01.ass", "Bocchi", "E01", None, None, 2, 0),
+            (
+                "葬送的芙莉莲_ep01.ass",
+                "葬送的芙莉莲",
+                "S01E01",
+                "ep01.mkv",
+                "voice",
+                3,
+                2,
+            ),
+        ]
+        assert [
+            s.subtitle_name for s in list_source_summaries(conn, work="Bocchi")
+        ] == ["Bocchi_ep01.ass"]
+        assert list_source_summaries(conn, work="Missing") == []
+
+        exported = export_catalog_sources(conn)
+        assert [source.work for source in exported] == ["Bocchi", "葬送的芙莉莲"]
+        bocchi, frieren = exported
+        assert bocchi.subtitle_name == "Bocchi_ep01.ass"
+        assert bocchi.quote_count == 2
+        assert [quote.text for quote in bocchi.quotes] == [
+            "魔法般的吉他独奏",
+            "草，太社恐了",
+        ]
+        assert frieren.media_name == "ep01.mkv"
+        assert frieren.audio_track == 0
+        assert frieren.audio_mode == "voice"
+        assert [quote.text for quote in frieren.quotes] == [
+            "收集魔法很有趣",
+            "如果是勇者辛美尔的话，他一定会这么做的",
+            'Say "hello-world" AND NOT *star*',
+        ]
+        assert frieren.quotes[0].audio_path == "clips/aa/aaa.ogg"
+        assert frieren.quotes[0].audio_digest == "aaa"
+        assert frieren.quotes[0].audio_mode == "voice"
+        assert frieren.quotes[2].audio_path is None
+        assert [s.work for s in export_catalog_sources(conn, work="Bocchi")] == [
+            "Bocchi"
+        ]
+        assert [
+            s.subtitle_name
+            for s in export_catalog_sources(conn, subtitle_name="葬送的芙莉莲_ep01.ass")
+        ] == ["葬送的芙莉莲_ep01.ass"]
+        assert export_catalog_sources(conn, work="Missing") == []
+        with pytest.raises(ValueError, match="at most one"):
+            export_catalog_sources(conn, work="Bocchi", subtitle_name="Bocchi_ep01.ass")
+
         sources_deleted, quotes_deleted = remove_sources(conn, work="葬送的芙莉莲")
         assert (sources_deleted, quotes_deleted) == (1, 3)
         assert list_referenced_audio_paths(conn) == set()
         optimize_catalog_db(conn)
 
     assert inspect_catalog_db(db_path) == (2, 0)
+
+
+def test_store_work_stats_and_random_match_for_all_backends(tmp_path: Path):
+    db_path = tmp_path / CATALOG_DB_FILENAME
+    _seed_sample_db(db_path)
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "quotes_db": CATALOG_DB_FILENAME,
+                "quotes": [{"text": "手写魔法台词", "work": "Bocchi"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    catalog = load_catalog(config_path=config_path)
+    with closing(open_quote_store(catalog)) as store:
+        stats = store.work_stats()
+        assert [
+            (s.work, s.source_count, s.quote_count, s.audio_count) for s in stats
+        ] == [
+            ("Bocchi", 1, 3, 0),
+            ("葬送的芙莉莲", 1, 3, 2),
+        ]
+        matched = store.random_match("辛美尔")
+        assert matched is not None
+        assert matched.quote.text == "如果是勇者辛美尔的话，他一定会这么做的"
+        matched_memory = store.random_match("手写魔法")
+        assert matched_memory is not None
+        assert matched_memory.quote.text == "手写魔法台词"
+        assert store.random_match("不存在的关键词") is None
+        assert store.random_match("  ") is not None
+
+    memory_path = tmp_path / "memory.json"
+    memory_path.write_text(
+        json.dumps(
+            {
+                "quotes": [
+                    {"text": "第一句", "work": "Alpha"},
+                    {"text": "第二句"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with closing(open_quote_store(load_catalog(config_path=memory_path))) as store:
+        stats = store.work_stats()
+        assert [
+            (s.work, s.source_count, s.quote_count, s.audio_count) for s in stats
+        ] == [
+            ("Alpha", 0, 1, 0),
+            (None, 0, 1, 0),
+        ]
+        matched = store.random_match("第一句")
+        assert matched is not None
+        assert matched.quote.text == "第一句"
+        assert store.random_match("第一句 第二句") is None
+        assert store.random_match("") is not None
+
+
+def test_verify_catalog_checks_clips_counts_orphans_and_fts(tmp_path: Path):
+    clip = tmp_path / "clips" / "aa" / "keep.ogg"
+    clip.parent.mkdir(parents=True)
+    clip.write_bytes(b"clip-data")
+    digest = hashlib.sha256(b"clip-data").hexdigest()
+    db_path = tmp_path / CATALOG_DB_FILENAME
+    with closing(init_catalog_db(db_path)) as conn:
+        replace_source_quotes(
+            conn,
+            subtitle_name="alpha.ass",
+            subtitle_sha256="sub",
+            media_name="episode.mkv",
+            media_fingerprint="fp",
+            audio_track=0,
+            audio_mode="voice",
+            params_hash="params",
+            work="Alpha",
+            episode="E01",
+            quotes=[
+                _quote_input(
+                    1,
+                    "Local clip",
+                    work="Alpha",
+                    audio_path="clips/aa/keep.ogg",
+                    audio_digest=digest,
+                    audio_mode="voice",
+                ),
+                _quote_input(
+                    2,
+                    "Remote clip",
+                    work="Alpha",
+                    audio_path="https://cdn.example.org/remote.ogg",
+                    audio_digest="remote",
+                    audio_mode="voice",
+                ),
+                _quote_input(3, "Plain text", work="Alpha"),
+            ],
+        )
+        result = verify_catalog(conn, base_dir=tmp_path)
+        assert result.ok is True
+        assert result.source_count == 1
+        assert result.quote_count == 3
+        assert result.audio_count == 2
+        assert result.checked_clips == 1
+        assert result.issues == ()
+
+        conn.execute("UPDATE sources SET quote_count = 99")
+        conn.execute("UPDATE quotes SET audio_digest = 'deadbeef' WHERE cue_index = 1")
+        conn.execute(
+            "UPDATE quotes SET audio_path = 'clips/bb/missing.ogg', audio_digest = NULL "
+            "WHERE cue_index = 2"
+        )
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute(
+            "INSERT INTO quotes (source_id, cue_index, text, search_text) "
+            "VALUES (999, 1, 'orphan', 'orphan')"
+        )
+        conn.execute("UPDATE quotes_fts_idx SET term = X'ff'")
+        conn.commit()
+
+        broken = verify_catalog(conn, base_dir=tmp_path)
+        assert broken.ok is False
+        assert broken.checked_clips == 2
+        joined = "\n".join(broken.issues)
+        assert "FTS5 integrity check failed" in joined
+        assert "quote_count mismatch for alpha.ass: recorded 99, actual 3" in joined
+        assert "1 quote(s) reference missing sources" in joined
+        assert "missing clip clips/bb/missing.ogg" in joined
+        assert "audio digest mismatch for clips/aa/keep.ogg" in joined
+        assert f"recorded deadbeef, actual {digest}" in joined
 
 
 def test_prune_sources_keeps_only_listed_names(tmp_path: Path):
