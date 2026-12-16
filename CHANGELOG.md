@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ansible `catalog` tag for catalog-only syncs and `just deploy` /
   `just sync-catalog` recipes.
 
+### Changed
+
+- Published the bilingual MkDocs documentation to GitHub Pages from the docs
+  workflow and pointed documentation links at the Pages site.
+- Updated GitHub Actions pins (`setup-uv` v10.4.2 and
+  `gh-action-pypi-publish` v1.14.3), refreshed `uv.lock`, and bumped `uv` to
+  0.13.16 for Docker and pre-commit.
+
 ### Fixed
 
 - Opted into `python-telegram-bot` `timedelta` `retry_after` handling
