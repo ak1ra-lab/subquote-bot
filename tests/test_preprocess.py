@@ -1209,3 +1209,271 @@ def test_expanduser_tilde_user_paths_isolated(tmp_path: Path, monkeypatch, capsy
     )
     assert "Wrote " in capsys.readouterr().out
     assert (fake_home / "cli-out" / CATALOG_DB_FILENAME).is_file()
+
+
+def test_preprocess_manifest_path_and_language_filters(tmp_path: Path):
+    subs = tmp_path / "mixed"
+    write_ass_subtitle(subs / "ep01.chs.ass", "简体正片")
+    write_ass_subtitle(subs / "ep01.cht.ass", "繁體正片")
+    write_ass_subtitle(subs / "Preview" / "ep02.chs.ass", "简体预告")
+    write_ass_subtitle(subs / "Bonus" / "pv.chs.ass", "简体特典")
+    manifest = tmp_path / "manifest.toml"
+
+    # Top-level path excludes combine with language filtering and are inherited.
+    manifest.write_text(
+        'output = "out_main"\n'
+        'include_languages = ["zh-Hans"]\n'
+        'exclude_paths = ["Preview/*", "Bonus/*"]\n\n'
+        "[[sources]]\n"
+        'subtitles = "mixed"\n'
+        'work = "Main"\n',
+        encoding="utf-8",
+    )
+    db_main = preprocess_manifest(manifest=manifest)
+    assert {q.text for q in load_all_quotes(db_main)} == {"简体正片"}
+
+    # Source-level exclude_paths overrides the top-level list.
+    manifest.write_text(
+        'output = "out_override"\n'
+        'include_languages = ["zh-Hans"]\n'
+        'exclude_paths = ["Preview/*", "Bonus/*"]\n\n'
+        "[[sources]]\n"
+        'subtitles = "mixed"\n'
+        'exclude_paths = ["Preview/*"]\n'
+        'work = "Override"\n',
+        encoding="utf-8",
+    )
+    db_override = preprocess_manifest(manifest=manifest)
+    assert {q.text for q in load_all_quotes(db_override)} == {
+        "简体正片",
+        "简体特典",
+    }
+
+    # Source-level [] clears the top-level exclude_paths filter.
+    manifest.write_text(
+        'output = "out_clear_exclude"\n'
+        'include_languages = ["zh-Hans"]\n'
+        'exclude_paths = ["Preview/*", "Bonus/*"]\n\n'
+        "[[sources]]\n"
+        'subtitles = "mixed"\n'
+        "exclude_paths = []\n"
+        'work = "Clear Exclude"\n',
+        encoding="utf-8",
+    )
+    db_clear_exclude = preprocess_manifest(manifest=manifest)
+    assert {q.text for q in load_all_quotes(db_clear_exclude)} == {
+        "简体正片",
+        "简体预告",
+        "简体特典",
+    }
+
+    # Source-level include_paths overrides the top-level whitelist.
+    manifest.write_text(
+        'output = "out_include"\n'
+        "include_languages = []\n"
+        'include_paths = ["Preview/*"]\n\n'
+        "[[sources]]\n"
+        'subtitles = "mixed"\n'
+        'include_paths = ["Bonus/*"]\n'
+        'work = "Whitelist"\n',
+        encoding="utf-8",
+    )
+    db_include = preprocess_manifest(manifest=manifest)
+    assert {q.text for q in load_all_quotes(db_include)} == {"简体特典"}
+
+    # Source-level [] clears the top-level include_paths whitelist.
+    manifest.write_text(
+        'output = "out_clear_include"\n'
+        "include_languages = []\n"
+        'include_paths = ["Preview/*"]\n\n'
+        "[[sources]]\n"
+        'subtitles = "mixed"\n'
+        "include_paths = []\n"
+        'work = "Clear Include"\n',
+        encoding="utf-8",
+    )
+    db_clear_include = preprocess_manifest(manifest=manifest)
+    assert {q.text for q in load_all_quotes(db_clear_include)} == {
+        "简体正片",
+        "繁體正片",
+        "简体预告",
+        "简体特典",
+    }
+
+
+def test_preprocess_include_paths_whitelist_directory(tmp_path: Path):
+    subs = tmp_path / "whitelist"
+    write_srt_subtitle(subs / "main.srt", "Main episode line")
+    write_srt_subtitle(subs / "Season1" / "ep02.srt", "Season episode line")
+    write_srt_subtitle(subs / "Preview" / "pv.srt", "Preview line")
+
+    db_path = preprocess(
+        subtitles=subs,
+        output=tmp_path / "out",
+        include_paths=["main.*", "Season1/*"],
+    )
+    assert {q.text for q in load_all_quotes(db_path)} == {
+        "Main episode line",
+        "Season episode line",
+    }
+
+
+def test_path_filter_explicit_file_input_uses_basename(tmp_path: Path):
+    subtitle = write_srt_subtitle(
+        tmp_path / "Web Preview" / "ep01.chs.srt",
+        "Explicit entry line",
+    )
+
+    # A directory-style pattern does not match an explicit file input.
+    db_path = preprocess(
+        subtitles=subtitle,
+        output=tmp_path / "explicit-ok",
+        exclude_paths=["Web Preview/*"],
+    )
+    assert [q.text for q in load_all_quotes(db_path)] == ["Explicit entry line"]
+
+    db_basename = preprocess(
+        subtitles=subtitle,
+        output=tmp_path / "explicit-basename",
+        include_paths=["ep01.*"],
+    )
+    assert [q.text for q in load_all_quotes(db_basename)] == ["Explicit entry line"]
+
+    with pytest.raises(ValueError, match="No subtitle files remain"):
+        preprocess(
+            subtitles=subtitle,
+            output=tmp_path / "explicit-excluded",
+            exclude_paths=["*.srt"],
+        )
+    with pytest.raises(ValueError, match="No subtitle files remain"):
+        preprocess(
+            subtitles=subtitle,
+            output=tmp_path / "explicit-not-included",
+            include_paths=["Web Preview/*"],
+        )
+
+
+def test_path_filter_runs_before_language_content_detection(
+    tmp_path: Path, monkeypatch
+):
+    from subquote_bot import languages as languages_module
+
+    subs = tmp_path / "before_language"
+    main = write_srt_subtitle(
+        subs / "main.srt",
+        "等雨停了我们就出发，窗外又下雨了，风把夏天吹回来了。",
+    )
+    preview = subs / "Preview" / "preview.srt"
+    preview.parent.mkdir(parents=True)
+    preview.write_text("not a valid subtitle", encoding="utf-8")
+
+    calls: list[Path] = []
+    real_detect = languages_module.detect_subtitle_content_languages
+
+    def spy_detect(path: Path, encoding: str | None = None) -> set[str]:
+        calls.append(path)
+        return real_detect(path, encoding=encoding)
+
+    monkeypatch.setattr(
+        languages_module, "detect_subtitle_content_languages", spy_detect
+    )
+
+    db_path = preprocess(
+        subtitles=subs,
+        output=tmp_path / "out",
+        exclude_paths=["Preview/*"],
+        include_languages=["zh-Hans"],
+        language_detection="auto",
+    )
+    assert [q.text for q in load_all_quotes(db_path)] == [
+        "等雨停了我们就出发，窗外又下雨了，风把夏天吹回来了。"
+    ]
+    assert main in calls
+    assert preview not in calls
+
+
+def test_path_filter_uses_visible_relative_path_through_symlink(
+    tmp_path: Path,
+):
+    actual = tmp_path / "actual"
+    write_srt_subtitle(actual / "Preview" / "preview.srt", "Preview line")
+    write_srt_subtitle(actual / "main.srt", "Main episode line")
+    visible = tmp_path / "visible"
+    try:
+        visible.symlink_to(actual, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symbolic links are not supported on this platform")
+
+    db_path = preprocess(
+        subtitles=visible,
+        output=tmp_path / "symlink-out",
+        exclude_paths=["Preview/*"],
+    )
+    assert [q.text for q in load_all_quotes(db_path)] == ["Main episode line"]
+
+
+def test_path_filter_prevents_duplicate_conflict_for_excluded_file(
+    tmp_path: Path,
+):
+    subs = tmp_path / "dups"
+    write_srt_subtitle(subs / "main" / "Show.srt", "Main episode line")
+    write_srt_subtitle(subs / "Preview" / "Show.srt", "Preview line")
+
+    with pytest.raises(ValueError, match="Duplicate subtitle filename"):
+        preprocess(subtitles=subs, output=tmp_path / "dup-out")
+
+    db_path = preprocess(
+        subtitles=subs,
+        output=tmp_path / "filtered-out",
+        exclude_paths=["Preview/*"],
+    )
+    assert [q.text for q in load_all_quotes(db_path)] == ["Main episode line"]
+
+
+def test_preprocess_empty_after_path_filter_error(tmp_path: Path):
+    subs = tmp_path / "filtered"
+    write_srt_subtitle(subs / "Preview" / "ep01.srt", "Preview line")
+    output = tmp_path / "out"
+    with pytest.raises(ValueError) as exc_info:
+        preprocess(
+            subtitles=subs,
+            output=output,
+            include_paths=["Bonus/*"],
+            exclude_paths=["Preview/*"],
+            include_languages=["zh-Hans"],
+            exclude_languages=["ja"],
+            language_detection="content",
+            work="Path Work",
+        )
+    message = str(exc_info.value)
+    assert (
+        "No subtitle files remain after language filtering and path filtering"
+        in message
+    )
+    assert "work='Path Work'" in message
+    assert "include_paths=['Bonus/*']" in message
+    assert "exclude_paths=['Preview/*']" in message
+    assert "include_languages=['zh-Hans']" in message
+    assert "exclude_languages=['ja']" in message
+    assert "language_detection='content'" in message
+    assert str(subs) in message
+    assert not output.exists()
+
+
+def test_params_hash_changes_with_path_configuration():
+    base = {
+        "subtitle_encoding": None,
+        "include_styles": None,
+        "exclude_styles": None,
+        "audio_track": None,
+        "audio_mode": None,
+        "work": None,
+        "episode": None,
+    }
+    default = _params_hash(**base)
+    hashes = {
+        default,
+        _params_hash(**base, include_paths=["Bonus/*"]),
+        _params_hash(**base, exclude_paths=["Preview/*"]),
+    }
+    assert len(hashes) == 3

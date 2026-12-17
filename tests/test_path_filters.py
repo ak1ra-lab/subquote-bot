@@ -1,11 +1,66 @@
 import unicodedata
 
 import pytest
+from pydantic import ValidationError
 
 from subquote_bot.path_filters import (
     is_subtitle_path_allowed,
     matches_path_pattern,
 )
+from subquote_bot.preprocess import ManifestSource, PreprocessManifest
+
+
+def test_manifest_path_fields_and_defaults():
+    manifest = PreprocessManifest.model_validate({"sources": [{"subtitles": "subs"}]})
+    assert manifest.include_paths == []
+    assert manifest.exclude_paths == []
+    assert manifest.sources[0].include_paths is None
+    assert manifest.sources[0].exclude_paths is None
+
+    source_model = ManifestSource.model_validate({"subtitles": "subs"})
+    assert source_model.include_paths is None
+    assert source_model.exclude_paths is None
+
+
+def test_manifest_path_fields_parse_and_source_empty_override():
+    manifest = PreprocessManifest.model_validate(
+        {
+            "include_paths": ["Season*/*", "*.chs.ass"],
+            "exclude_paths": ["Preview*/**", "Bonus/*"],
+            "sources": [
+                {"subtitles": "subs/a"},
+                {
+                    "subtitles": "subs/b",
+                    "include_paths": [],
+                    "exclude_paths": [],
+                },
+            ],
+        }
+    )
+    assert manifest.include_paths == ["Season*/*", "*.chs.ass"]
+    assert manifest.exclude_paths == ["Preview*/**", "Bonus/*"]
+    assert manifest.sources[0].include_paths is None
+    assert manifest.sources[0].exclude_paths is None
+    assert manifest.sources[1].include_paths == []
+    assert manifest.sources[1].exclude_paths == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"include_paths": [123], "sources": [{"subtitles": "subs"}]},
+        {"include_paths": ["   "], "sources": [{"subtitles": "subs"}]},
+        {"exclude_paths": [None], "sources": [{"subtitles": "subs"}]},
+        {"include_paths": "Preview/*", "sources": [{"subtitles": "subs"}]},
+        {"path_filters": [], "sources": [{"subtitles": "subs"}]},
+        {"sources": [{"subtitles": "subs", "include_paths": [123]}]},
+        {"sources": [{"subtitles": "subs", "exclude_paths": ["  "]}]},
+        {"sources": [{"subtitles": "subs", "exclude_paths": None, "extra": 1}]},
+    ],
+)
+def test_manifest_path_fields_reject_invalid_payloads(payload):
+    with pytest.raises(ValidationError):
+        PreprocessManifest.model_validate(payload)
 
 
 @pytest.mark.parametrize(

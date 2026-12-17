@@ -762,3 +762,59 @@ def test_preprocess_cli_language_options(tmp_path, capsys):
         )
     assert exit_info.value.code == 2
     assert "cannot be combined with --manifest" in capsys.readouterr().err
+
+
+def test_preprocess_cli_path_options(tmp_path, capsys):
+    from contextlib import closing
+
+    from subquote_bot.store import CATALOG_DB_FILENAME, connect_catalog_db
+
+    subs = tmp_path / "subs"
+    (subs / "Preview").mkdir(parents=True)
+    (subs / "Bonus").mkdir()
+    (subs / "ep01.chs.srt").write_text(
+        "1\n00:00:00,200 --> 00:00:00,700\n正片台词\n", encoding="utf-8"
+    )
+    (subs / "Preview" / "ep02.chs.srt").write_text(
+        "1\n00:00:00,200 --> 00:00:00,700\n预告台词\n", encoding="utf-8"
+    )
+    (subs / "Bonus" / "pv.chs.srt").write_text(
+        "1\n00:00:00,200 --> 00:00:00,700\n特典台词\n", encoding="utf-8"
+    )
+    out = tmp_path / "out"
+    main(
+        [
+            "preprocess",
+            "--subtitles",
+            str(subs),
+            "--include-path",
+            "*.srt",
+            "ep*.srt",
+            "--exclude-path",
+            "Preview/*",
+            "--exclude-path",
+            "Bonus/*",
+            "--output",
+            str(out),
+        ]
+    )
+    assert "Wrote " in capsys.readouterr().out
+    with closing(connect_catalog_db(out / CATALOG_DB_FILENAME, read_only=True)) as conn:
+        texts = [row[0] for row in conn.execute("SELECT text FROM quotes").fetchall()]
+    assert texts == ["正片台词"]
+
+    for option in (
+        ("--include-path", "Preview/*"),
+        ("--exclude-path", "Bonus/*"),
+    ):
+        with pytest.raises(SystemExit) as exit_info:
+            main(
+                [
+                    "preprocess",
+                    "--manifest",
+                    str(tmp_path / "manifest.toml"),
+                    *option,
+                ]
+            )
+        assert exit_info.value.code == 2
+        assert "cannot be combined with --manifest" in capsys.readouterr().err

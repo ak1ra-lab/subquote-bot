@@ -34,6 +34,7 @@ from subquote_bot.languages import (
     LanguageDetection,
     filter_subtitle_paths,
 )
+from subquote_bot.path_filters import is_subtitle_path_allowed
 from subquote_bot.store import (
     CATALOG_DB_FILENAME,
     QuoteInput,
@@ -219,6 +220,8 @@ class ManifestSource(BaseModel):
     include_languages: list[NonEmpty] | None = None
     exclude_languages: list[NonEmpty] | None = None
     language_detection: LanguageDetection | None = None
+    include_paths: list[NonEmpty] | None = None
+    exclude_paths: list[NonEmpty] | None = None
     audio_track: int | None = Field(default=None, ge=0)
     audio_mode: AudioMode | None = None
     work: NonEmpty | None = None
@@ -242,6 +245,8 @@ class PreprocessManifest(BaseModel):
     include_languages: list[NonEmpty] = Field(default_factory=list)
     exclude_languages: list[NonEmpty] = Field(default_factory=list)
     language_detection: LanguageDetection = "auto"
+    include_paths: list[NonEmpty] = Field(default_factory=list)
+    exclude_paths: list[NonEmpty] = Field(default_factory=list)
     audio_track: int = Field(default=0, ge=0)
     audio_mode: AudioMode = "voice"
     sources: list[ManifestSource] = Field(min_length=1)
@@ -254,12 +259,17 @@ def load_preprocess_manifest(path: Path) -> PreprocessManifest:
     return PreprocessManifest.model_validate(read_document(path))
 
 
-def expand_subtitle_paths(
+@dataclass(frozen=True)
+class _SubtitleEntry:
+    path: Path
+    root: Path | None
+
+
+def _expand_subtitle_entries(
     subtitles: Path | Sequence[Path],
     *,
     extensions: Collection[str] | None = None,
-) -> list[Path]:
-    """Expand subtitle files and directories (recursively) into a deduplicated list."""
+) -> list[_SubtitleEntry]:
     raw_items = [subtitles] if isinstance(subtitles, Path) else list(subtitles)
     items = [item.expanduser() for item in raw_items]
     if not items:
@@ -274,7 +284,7 @@ def expand_subtitle_paths(
         else SUBTITLE_EXTENSIONS
     )
 
-    expanded: list[Path] = []
+    entries: list[_SubtitleEntry] = []
     seen: set[Path] = set()
     for item in items:
         if not item.exists():
@@ -291,15 +301,27 @@ def expand_subtitle_paths(
                 resolved = match.resolve()
                 if resolved not in seen:
                     seen.add(resolved)
-                    expanded.append(match)
+                    entries.append(_SubtitleEntry(match, item))
         elif item.is_file():
             resolved = item.resolve()
             if resolved not in seen:
                 seen.add(resolved)
-                expanded.append(item)
+                entries.append(_SubtitleEntry(item, None))
         else:
             raise ValueError(f"Subtitle path is not a file or directory: {item}")
-    return expanded
+    return entries
+
+
+def expand_subtitle_paths(
+    subtitles: Path | Sequence[Path],
+    *,
+    extensions: Collection[str] | None = None,
+) -> list[Path]:
+    """Expand subtitle files and directories (recursively) into a deduplicated list."""
+    return [
+        entry.path
+        for entry in _expand_subtitle_entries(subtitles, extensions=extensions)
+    ]
 
 
 def _guess_source_metadata(path: Path) -> tuple[str | None, str | None]:
@@ -483,6 +505,8 @@ def _params_hash(
     include_languages: Sequence[str] | None = None,
     exclude_languages: Sequence[str] | None = None,
     language_detection: str = "auto",
+    include_paths: Sequence[str] | None = None,
+    exclude_paths: Sequence[str] | None = None,
 ) -> str:
     payload = {
         "subtitle_encoding": subtitle_encoding,
@@ -491,6 +515,8 @@ def _params_hash(
         "include_languages": list(include_languages or ()),
         "exclude_languages": list(exclude_languages or ()),
         "language_detection": language_detection,
+        "include_paths": list(include_paths or ()),
+        "exclude_paths": list(exclude_paths or ()),
         "audio_track": audio_track,
         "audio_mode": audio_mode,
         "work": work,
@@ -640,6 +666,8 @@ def _prepare_sources(
     include_languages: Sequence[str] | None = None,
     exclude_languages: Sequence[str] | None = None,
     language_detection: LanguageDetection = "auto",
+    include_paths: Sequence[str] | None = None,
+    exclude_paths: Sequence[str] | None = None,
     audio_mode: AudioMode = "voice",
     work: str | None = None,
     seen_names: set[str] | None = None,
@@ -653,7 +681,22 @@ def _prepare_sources(
         raise ValueError("--work cannot be empty")
 
     subtitle_inputs = [subtitles] if isinstance(subtitles, Path) else list(subtitles)
-    subtitle_paths = expand_subtitle_paths(subtitles)
+    subtitle_entries = _expand_subtitle_entries(subtitles)
+    if include_paths or exclude_paths:
+        subtitle_entries = [
+            entry
+            for entry in subtitle_entries
+            if is_subtitle_path_allowed(
+                (
+                    entry.path.relative_to(entry.root).as_posix()
+                    if entry.root is not None
+                    else entry.path.name
+                ),
+                include_patterns=include_paths,
+                exclude_patterns=exclude_paths,
+            )
+        ]
+    subtitle_paths = [entry.path for entry in subtitle_entries]
     subtitle_paths = filter_subtitle_paths(
         subtitle_paths,
         include_languages=include_languages,
@@ -664,8 +707,10 @@ def _prepare_sources(
     )
     if not subtitle_paths:
         raise ValueError(
-            "No subtitle files remain after language filtering "
+            "No subtitle files remain after language filtering and path filtering "
             f"(work={work!r}, "
+            f"include_paths={list(include_paths or ())!r}, "
+            f"exclude_paths={list(exclude_paths or ())!r}, "
             f"include_languages={list(include_languages or ())!r}, "
             f"exclude_languages={list(exclude_languages or ())!r}, "
             f"language_detection={language_detection!r}, "
@@ -740,6 +785,8 @@ def _prepare_sources(
                     include_languages=include_languages,
                     exclude_languages=exclude_languages,
                     language_detection=language_detection,
+                    include_paths=include_paths,
+                    exclude_paths=exclude_paths,
                     audio_track=source_audio_track,
                     audio_mode=source_audio_mode,
                     work=resolved_work,
@@ -957,6 +1004,8 @@ def preprocess(
     include_languages: Sequence[str] | None = None,
     exclude_languages: Sequence[str] | None = None,
     language_detection: LanguageDetection = "auto",
+    include_paths: Sequence[str] | None = None,
+    exclude_paths: Sequence[str] | None = None,
     audio_mode: AudioMode = "voice",
     work: str | None = None,
     force: bool = False,
@@ -977,6 +1026,8 @@ def preprocess(
         include_languages=include_languages,
         exclude_languages=exclude_languages,
         language_detection=language_detection,
+        include_paths=include_paths,
+        exclude_paths=exclude_paths,
         audio_mode=audio_mode,
         work=work,
     )
@@ -1073,6 +1124,16 @@ def preprocess_manifest(
                     entry.language_detection
                     if entry.language_detection is not None
                     else parsed.language_detection
+                ),
+                include_paths=(
+                    entry.include_paths
+                    if entry.include_paths is not None
+                    else parsed.include_paths
+                ),
+                exclude_paths=(
+                    entry.exclude_paths
+                    if entry.exclude_paths is not None
+                    else parsed.exclude_paths
                 ),
                 audio_mode=(
                     entry.audio_mode

@@ -87,6 +87,28 @@ def _add_language_filter_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_path_filter_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--include-path",
+        action="extend",
+        nargs="+",
+        metavar="PATTERN",
+        help=(
+            "Only keep subtitle files whose relative path or basename "
+            "matches glob PATTERN"
+        ),
+    )
+    parser.add_argument(
+        "--exclude-path",
+        action="extend",
+        nargs="+",
+        metavar="PATTERN",
+        help=(
+            "Skip subtitle files whose relative path or basename matches glob PATTERN"
+        ),
+    )
+
+
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Telegram inline quote bot",
@@ -141,6 +163,7 @@ def create_parser() -> argparse.ArgumentParser:
         help="Override subtitle encoding (default: auto-detect)",
     )
     _add_style_filter_options(prepare)
+    _add_path_filter_options(prepare)
     _add_language_filter_options(prepare)
     prepare.add_argument(
         "--media",
@@ -357,6 +380,8 @@ def run_preprocess(args: argparse.Namespace) -> None:
                 ("--include-language", args.include_language),
                 ("--exclude-language", args.exclude_language),
                 ("--language-detection", args.language_detection),
+                ("--include-path", args.include_path),
+                ("--exclude-path", args.exclude_path),
                 ("--audio-track", args.audio_track),
                 ("--audio-mode", args.audio_mode),
                 ("--work", args.work),
@@ -391,6 +416,8 @@ def run_preprocess(args: argparse.Namespace) -> None:
             language_detection=(
                 "auto" if args.language_detection is None else args.language_detection
             ),
+            include_paths=args.include_path,
+            exclude_paths=args.exclude_path,
             audio_mode="voice" if args.audio_mode is None else args.audio_mode,
             work=args.work,
             force=args.force,
