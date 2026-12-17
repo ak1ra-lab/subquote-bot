@@ -145,6 +145,13 @@ manifest's directory. CLI `--output` overrides `output` from the manifest, and
 `--prune` removes any sources already in `catalog.sqlite3` that are no longer
 present in the current run.
 
+`~` and `~user` paths are expanded in manifests (`output`, `subtitles`, and
+`media`, as strings or lists) and in CLI path arguments such as `--manifest`,
+`--output`, `--subtitles`, and `--media`. Relative manifest paths still resolve
+against the manifest's directory and relative CLI paths against the current
+working directory; environment variables like `$VAR` are not expanded. Missing
+path errors show the expanded path that was checked.
+
 ## Incremental updates and re-running
 
 `catalog.sqlite3` tracks each ingested subtitle file by its Unicode-normalized

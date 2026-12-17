@@ -103,6 +103,8 @@ include_styles = [] # 显式覆盖顶层默认值，保留全部样式
 
 清单中相对路径的 `output`、`subtitles` 和 `media` 均相对于清单文件所在目录解析。命令行传入 `--output` 可覆盖清单中的 `output`；搭配 `--prune` 会删除 `catalog.sqlite3` 中不在本次运行范围内的旧来源。
 
+清单中的 `output`、`subtitles`、`media`（字符串和列表形式）以及命令行路径参数（如 `--manifest`、`--output`、`--subtitles`、`--media` 等）均支持 `~` 与 `~user` 路径展开。清单中的相对路径仍相对于清单文件所在目录解析，命令行相对路径仍相对于当前工作目录解析；不支持也不需要展开 `$VAR` 环境变量。路径缺失时报错会显示展开后的实际路径，便于排查。
+
 ## 增量追加与重复执行
 
 `catalog.sqlite3` 会按经 Unicode 规范化的字幕文件名（`subtitle_name`）记录每集字幕的 SHA-256、媒体快速指纹以及预处理参数：
