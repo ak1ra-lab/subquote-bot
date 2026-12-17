@@ -111,6 +111,50 @@ include_styles = [] # 显式覆盖顶层默认值，保留全部样式
 
 清单中的 `output`、`subtitles`、`media`（字符串和列表形式）以及命令行路径参数（如 `--manifest`、`--output`、`--subtitles`、`--media` 等）均支持 `~` 与 `~user` 路径展开。清单中的相对路径仍相对于清单文件所在目录解析，命令行相对路径仍相对于当前工作目录解析；不支持也不需要展开 `$VAR` 环境变量。路径缺失时报错会显示展开后的实际路径，便于排查。
 
+### 字幕路径筛选
+
+语言筛选无法区分正片与同语言的额外内容（如预告、特典、MV 等）。可以在顶层或来源级配置通用的字幕路径筛选，直接指向整个目录并按模式保留或排除候选字幕文件，无需写死任何作品、字幕组或目录名称：
+
+- `include_paths`：仅保留至少匹配一个 glob 模式的字幕文件；空列表表示不启用包含筛选。
+- `exclude_paths`：排除匹配任意一个 glob 模式的字幕文件；排除优先于包含。
+
+来源未填写或设为 `null` 时继承顶层配置；来源显式写 `[]` 会把顶层的 `include_paths` 或 `exclude_paths` 清空为“不过滤”。两个列表都为空时不做任何路径过滤，保持原有行为不变。
+
+匹配规则：
+
+- 目录型 `subtitles` 输入会计算候选文件相对于该输入目录的 POSIX 相对路径（使用 `/` 分隔），例如 `Web Preview/ep01.chs.ass`、`Bonus/extra.chs.ass`；显式文件型输入只使用文件名 basename。basename 始终可用于匹配。
+- 不含 `/` 的模式可匹配任意子目录中的 basename（如 `*.lrc`、`*Preview*`）；含 `/` 的模式匹配完整相对路径（如 `Web Preview/*`、`Bonus/*`、`Preview*/**`）。
+- `*` 匹配单个路径段内任意字符，`?` 匹配单个路径段内单个字符，`[abc]` / `[a-z]` 为字符类（`[!abc]` / `[^abc]` 表示取反）。`**` 匹配零个或多个路径段：`**/Bonus/**` 同时匹配 `Bonus/a.ass` 与 `X/Bonus/a.ass`，`Preview*/**` 匹配任意层级的预览目录内容。
+- 路径与模式统一做 Unicode NFC 规范化，默认大小写敏感（遵循实际文件路径）。匹配基于展开后的用户可见路径，而不是解析后的绝对真实路径，因此符号链接路径按输入写法匹配。
+
+路径过滤在递归展开路径之后、语言过滤/内容检测、媒体匹配、重复字幕文件名检查、字幕读取、cue 提取与哈希计算之前执行。被路径排除的文件不会触发语言内容检测读取，也不会参与重名冲突检查；媒体文件不参与路径过滤。路径过滤和语言过滤组合后如果某个来源没有任何剩余字幕文件，预处理会抛出清晰错误，信息包含作品/来源上下文、路径与语言过滤配置、检测策略和原始 `subtitles` 输入。
+
+```toml
+# 用于指向包含正片和额外内容的整个目录的通用清单
+output = "~/config/anime"
+include_languages = ["zh-Hans"]
+exclude_paths = ["Preview*/**", "Web Preview/*", "Bonus/*", "MV/*", "SP/*"]
+
+[[sources]]
+subtitles = "~/media/anime/show-a"
+work = "番剧 A"
+
+[[sources]]
+subtitles = "~/media/anime/show-b"
+include_paths = ["Season01/*"] # 白名单保留正片路径
+exclude_paths = [] # 对该来源清空顶层排除规则
+```
+
+命令行提供可重复/多值的 `--include-path` 与 `--exclude-path`，语义与清单字段一致，且不能与 `--manifest` 同时使用：
+
+```bash
+uv run subquote-bot preprocess \
+  --subtitles ~/media/anime/show-a \
+  --include-language zh-Hans \
+  --exclude-path "Preview*/**" "Bonus/*" "MV/*" \
+  --output ~/config/anime
+```
+
 ### 字幕语言筛选
 
 当同一目录下混合了多个语言版本（例如 `episode.chs.ass` 与 `episode.cht.ass`）时，可以通过清单字段及对应的命令行选项直接按语言筛选文件，无需逐个列出字幕文件。顶层与每个来源均支持以下配置：
@@ -164,7 +208,7 @@ include_languages = [] # 对该来源清空顶层筛选
 
 未识别到语言的文件行为明确：没有启用 `include_languages` 时保留（除非匹配排除项）；只配置 `exclude_languages` 且未匹配排除项时保留；配置了非空 `include_languages` 时，所选策略识别不出语言即视为不匹配而排除。
 
-语言过滤发生在递归展开路径之后，媒体匹配、重复字幕文件名检查、字幕读取、cue 提取与哈希计算之前。被过滤掉的字幕不会被解析，媒体文件不参与语言过滤。如果某个来源过滤后没有任何剩余字幕文件，预处理会抛出清晰错误，信息包含作品/来源上下文、语言过滤器、检测策略与原始 `subtitles` 输入。
+语言过滤发生在路径过滤之后，媒体匹配、重复字幕文件名检查、字幕读取、cue 提取与哈希计算之前。被过滤掉的字幕不会被解析，媒体文件不参与语言过滤。如果某个来源过滤后没有任何剩余字幕文件，预处理会抛出清晰错误，信息包含作品/来源上下文、语言过滤器、检测策略与原始 `subtitles` 输入。
 
 命令行提供可重复/多值的 `--include-language`、`--exclude-language` 以及 `--language-detection`，语义与清单字段一致，且不能与 `--manifest` 同时使用。
 
@@ -173,7 +217,7 @@ include_languages = [] # 对该来源清空顶层筛选
 `catalog.sqlite3` 会按经 Unicode 规范化的字幕文件名（`subtitle_name`）记录每集字幕的 SHA-256、媒体快速指纹以及预处理参数：
 
 - **字幕、媒体与参数均未变化**：直接跳过该集，不调用 FFmpeg；即使把字幕移动到其他父目录也不会重复导入。
-- **仅修改字幕文本、ASS 样式过滤、语言筛选或 `--work`**（媒体、音轨和音频模式未变）：按 `(start, end)` 时间段直接复用磁盘已有切片，跳过 FFmpeg，仅在单事务内原子替换该集语录。`include_languages`、`exclude_languages` 与 `language_detection` 都会计入参数哈希。
+- **仅修改字幕文本、ASS 样式过滤、路径筛选、语言筛选或 `--work`**（媒体、音轨和音频模式未变）：按 `(start, end)` 时间段直接复用磁盘已有切片，跳过 FFmpeg，仅在单事务内原子替换该集语录。`include_paths`、`exclude_paths`、`include_languages`、`exclude_languages` 与 `language_detection` 都会计入参数哈希。
 - **新增剧集或新番剧**：直接追加写入 `catalog.sqlite3`，不影响已有数据；由于使用 WAL 模式，运行中的机器人无需重启即可搜到新追加的语录。
 - **`--prune`**：移除数据库中不在本次运行内的旧来源（适合搭配 `--manifest` 做声明式重建）。
 - **`--force`**：忽略指纹缓存，强制重新切片并更新。

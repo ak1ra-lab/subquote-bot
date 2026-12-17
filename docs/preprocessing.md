@@ -158,6 +158,79 @@ against the manifest's directory and relative CLI paths against the current
 working directory; environment variables like `$VAR` are not expanded. Missing
 path errors show the expanded path that was checked.
 
+### Subtitle path filtering
+
+Language filtering cannot separate main-episode subtitles from same-language
+extras such as previews, bonuses, or music videos. Use top-level or per-source
+path filters to keep or exclude candidate subtitle files by their visible
+relative path without hard-coding any show, group, or directory name:
+
+- `include_paths`: keep only subtitle files matching at least one glob pattern.
+  An empty list disables the include restriction.
+- `exclude_paths`: drop subtitle files matching any glob pattern. Exclusions
+  take priority over inclusions.
+
+Source fields inherit top-level values when omitted or `null`; setting a source
+field to `[]` explicitly clears a top-level `include_paths` or `exclude_paths`
+filter. When both lists are empty, no path filtering is applied and behavior is
+unchanged.
+
+Matching rules:
+
+- A directory `subtitles` input produces a POSIX relative path against that
+  input directory (`/` separators), for example
+  `Web Preview/ep01.chs.ass` or `Bonus/extra.chs.ass`. An explicit file input
+  uses only its basename, and basename is always available for matching.
+- Patterns without `/` match the basename in any subdirectory (`*.lrc`,
+  `*Preview*`). Patterns containing `/` match the full relative path
+  (`Web Preview/*`, `Bonus/*`, `Preview*/**`).
+- `*` matches any characters within one path segment, `?` matches one
+  character in a segment, and `[abc]` / `[a-z]` matches a character class
+  (`[!abc]` / `[^abc]` for negation). `**` matches zero or more path segments:
+  `**/Bonus/**` matches both `Bonus/a.ass` and `X/Bonus/a.ass`, and
+  `Preview*/**` matches preview directory contents at any depth.
+- Paths and patterns are normalized with Unicode NFC and matching is
+  case-sensitive, following the actual file path. Matching uses the visible
+  path produced by expansion, not the resolved real path, so symlink paths are
+  matched as written.
+
+Path filtering runs after recursive path expansion and before language
+filtering/content detection, media matching, duplicate subtitle-filename
+checks, subtitle reads, cue extraction, and hashing. Files excluded by path are
+not read for language detection and do not participate in duplicate-name
+conflicts; media files are never path-filtered. If path and language filtering
+together leave a source with no subtitle files, preprocessing fails with a
+clear error including the work/source context, path and language filter
+settings, detection strategy, and original `subtitles` input.
+
+```toml
+# Generic manifest for a whole directory containing main and extra content
+output = "~/config/anime"
+include_languages = ["zh-Hans"]
+exclude_paths = ["Preview*/**", "Web Preview/*", "Bonus/*", "MV/*", "SP/*"]
+
+[[sources]]
+subtitles = "~/media/anime/show-a"
+work = "Show A"
+
+[[sources]]
+subtitles = "~/media/anime/show-b"
+include_paths = ["Season01/*"] # whitelist main paths
+exclude_paths = [] # clear top-level excludes for this source
+```
+
+The CLI equivalents are repeatable/multi-value `--include-path` and
+`--exclude-path` options; they follow the same semantics as manifest fields and
+cannot be combined with `--manifest`:
+
+```bash
+uv run subquote-bot preprocess \
+  --subtitles ~/media/anime/show-a \
+  --include-language zh-Hans \
+  --exclude-path "Preview*/**" "Bonus/*" "MV/*" \
+  --output ~/config/anime
+```
+
 ### Subtitle language filtering
 
 When a directory mixes several language versions (for example
@@ -247,9 +320,9 @@ are kept with only `exclude_languages` configured when they do not match an
 excluded label. With a non-empty `include_languages` filter, a file that cannot
 be identified by the selected strategy does not match and is excluded.
 
-Language filtering runs after recursive path expansion and before media
-matching, duplicate subtitle-filename checks, subtitle reads, cue extraction,
-and hashing. Filtered-out subtitles are never parsed; media files are never
+Language filtering runs after path filtering and before media matching,
+duplicate subtitle-filename checks, subtitle reads, cue extraction, and
+hashing. Filtered-out subtitles are never parsed; media files are never
 language-filtered. If a source has no subtitle files left after filtering,
 preprocessing fails with a clear error containing the work/source context,
 language filters, detection strategy, and original subtitles input.
@@ -266,11 +339,12 @@ fingerprint, and preprocessing options:
 
 - **Unchanged subtitles**: skipped immediately with zero FFmpeg calls, even if
   the subtitle file was moved to a different parent directory.
-- **Edited subtitle text, style filters, language filters, or `--work`** (same
-  media, track, and audio mode): existing clips with unchanged `(start, end)`
-  timestamps are reused directly without re-running FFmpeg, and the source's
-  quotes are atomically replaced. `include_languages`, `exclude_languages`, and
-  `language_detection` are part of the stored parameter hash.
+- **Edited subtitle text, style filters, path filters, language filters, or
+  `--work`** (same media, track, and audio mode): existing clips with unchanged
+  `(start, end)` timestamps are reused directly without re-running FFmpeg, and
+  the source's quotes are atomically replaced. `include_paths`, `exclude_paths`,
+  `include_languages`, `exclude_languages`, and `language_detection` are part
+  of the stored parameter hash.
 - **New episodes or new series**: appended to `catalog.sqlite3` without
   touching existing entries. Because the database uses WAL mode, a running bot
   picks up newly committed quotes automatically without restarting.
