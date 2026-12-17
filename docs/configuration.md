@@ -115,6 +115,7 @@ search and send quotes; commands are convenience and inspection helpers:
   20 work groups are shown). Set `admin_ids` to restrict this command to
   specific Telegram user IDs; when omitted it is available to everyone.
 - `/works [page]` — browse all work groups with quote/audio counts, 25 per page.
+  Replies include Previous/Next inline buttons that edit the message in place.
 - `/random [keywords]` — immediately send one random quote, optionally filtered
   with the same keyword search syntax as inline mode. Local clips upload lazily;
   if an upload or send fails, the bot falls back to sending the quote text.
