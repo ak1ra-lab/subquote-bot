@@ -231,6 +231,7 @@ def test_slash_commands_dispatch(tmp_path: Path, monkeypatch):
     )
     config = BotConfig("test", "123:test", load_catalog(config_path=path))
     messages: list[dict] = []
+    edited_messages: list[dict] = []
     registered_commands: list[dict] = []
 
     async def request(self, url, request_data, **kwargs):
@@ -251,6 +252,17 @@ def test_slash_commands_dispatch(tmp_path: Path, monkeypatch):
                 messages.append(request_data.parameters)
                 result = {
                     "message_id": 1,
+                    "date": 1,
+                    "chat": {"id": 42, "type": "private"},
+                    "text": request_data.parameters.get("text", ""),
+                }
+            case "answerCallbackQuery":
+                assert request_data.parameters["callback_query_id"] == "cb1"
+                result = True
+            case "editMessageText":
+                edited_messages.append(request_data.parameters)
+                result = {
+                    "message_id": 5,
                     "date": 1,
                     "chat": {"id": 42, "type": "private"},
                     "text": request_data.parameters.get("text", ""),
@@ -304,6 +316,30 @@ def test_slash_commands_dispatch(tmp_path: Path, monkeypatch):
             ]
             for uid, text, command in commands:
                 await app.process_update(command_update(app, uid, text, command))
+            await app.process_update(
+                Update.de_json(
+                    {
+                        "update_id": 10,
+                        "callback_query": {
+                            "id": "cb1",
+                            "from": {
+                                "id": 7,
+                                "is_bot": False,
+                                "first_name": "User",
+                            },
+                            "message": {
+                                "message_id": 5,
+                                "date": 1,
+                                "chat": {"id": 42, "type": "private"},
+                                "text": "Works (page 1/1, 2 groups)",
+                            },
+                            "chat_instance": "test",
+                            "data": "works:1",
+                        },
+                    },
+                    app.bot,
+                )
+            )
             await app.post_shutdown(app)
 
     asyncio.run(scenario())
@@ -338,6 +374,8 @@ def test_slash_commands_dispatch(tmp_path: Path, monkeypatch):
     assert "Version:" in messages[8]["text"]
     assert __version__ in messages[8]["text"]
     assert messages[8]["parse_mode"] == "HTML"
+    assert len(edited_messages) == 1
+    assert "Works (page 1/1, 2 groups)" in edited_messages[0]["text"]
 
 
 def test_command_localization_admin_and_works_pagination(tmp_path: Path):
@@ -423,7 +461,10 @@ def test_command_localization_admin_and_works_pagination(tmp_path: Path):
         assert "<b>Work 00</b>" in page1_text
         assert "<b>Work 24</b>" in page1_text
         assert "<b>Work 25</b>" not in page1_text
-        assert "下一页：/works 2" in page1_text
+        assert "/works 2" not in page1_text
+        assert page1[0][1]["reply_markup"].to_dict() == {
+            "inline_keyboard": [[{"text": "下一页 »", "callback_data": "works:2"}]]
+        }
 
         page2 = await invoke(catalog.works, args=("2",), language_code="en-US")
         page2_text = page2[0][0]
@@ -431,8 +472,56 @@ def test_command_localization_admin_and_works_pagination(tmp_path: Path):
         assert page2_text.count("• <b>") == 5
         assert "<b>Work 25</b>" in page2_text
         assert "<b>Work 29</b>" in page2_text
-        assert "Previous: /works 1" in page2_text
         assert "Next:" not in page2_text
+        assert page2[0][1]["reply_markup"].to_dict() == {
+            "inline_keyboard": [[{"text": "« Previous", "callback_data": "works:1"}]]
+        }
+
+        callback_answers: list[tuple[str | None, dict]] = []
+        edited_messages: list[tuple[str, dict]] = []
+
+        async def answer_callback(text: str | None = None, **kwargs):
+            callback_answers.append((text, kwargs))
+
+        async def edit_message_text(text: str, **kwargs):
+            edited_messages.append((text, kwargs))
+
+        callback_update = SimpleNamespace(
+            callback_query=SimpleNamespace(
+                data="works:2",
+                answer=answer_callback,
+                edit_message_text=edit_message_text,
+            ),
+            effective_user=SimpleNamespace(id=7, language_code="zh-CN"),
+        )
+        await catalog.works_callback(callback_update, SimpleNamespace())
+        assert callback_answers == [(None, {})]
+        assert len(edited_messages) == 1
+        assert "作品列表（第 2/2 页，共 30 组）" in edited_messages[0][0]
+        assert edited_messages[0][1]["reply_markup"].to_dict() == {
+            "inline_keyboard": [[{"text": "« 上一页", "callback_data": "works:1"}]]
+        }
+
+        invalid_callback_answers: list[tuple[str | None, dict]] = []
+
+        async def answer_invalid_callback(text: str | None = None, **kwargs):
+            invalid_callback_answers.append((text, kwargs))
+
+        async def unexpected_edit(*args, **kwargs):
+            raise AssertionError("invalid page should not edit the message")
+
+        invalid_callback_update = SimpleNamespace(
+            callback_query=SimpleNamespace(
+                data="works:3",
+                answer=answer_invalid_callback,
+                edit_message_text=unexpected_edit,
+            ),
+            effective_user=SimpleNamespace(id=7, language_code="en-US"),
+        )
+        await catalog.works_callback(invalid_callback_update, SimpleNamespace())
+        assert invalid_callback_answers == [
+            ("Page 3 does not exist (total 2 pages).", {"show_alert": True})
+        ]
 
         invalid = await invoke(catalog.works, args=("abc",))
         assert "用法：/works" in invalid[0][0]
@@ -701,7 +790,11 @@ def test_run_bots_starts_and_stops_all_applications(monkeypatch):
             self.running = False
 
         async def start_polling(self, **kwargs):
-            assert kwargs["allowed_updates"] == [Update.INLINE_QUERY, Update.MESSAGE]
+            assert kwargs["allowed_updates"] == [
+                Update.INLINE_QUERY,
+                Update.MESSAGE,
+                Update.CALLBACK_QUERY,
+            ]
             assert kwargs["drop_pending_updates"] is True
             events.append(f"{self.name}:poll")
             self.running = True

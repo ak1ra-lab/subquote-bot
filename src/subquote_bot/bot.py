@@ -11,6 +11,8 @@ from html import escape
 from pathlib import Path
 
 from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     InlineQueryResult,
     InlineQueryResultArticle,
     InlineQueryResultAudio,
@@ -24,6 +26,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     InlineQueryHandler,
@@ -32,7 +35,12 @@ from telegram.ext import (
 from subquote_bot import __version__
 from subquote_bot.audio import AudioUploader
 from subquote_bot.config import BotConfig, CatalogConfig, Quote
-from subquote_bot.store import IndexedQuote, QuoteStore, open_quote_store
+from subquote_bot.store import (
+    IndexedQuote,
+    QuoteStore,
+    WorkStats,
+    open_quote_store,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +103,12 @@ def _reply_language(update: Update) -> str:
     return "en"
 
 
-async def _reply_html(update: Update, text: str) -> None:
+async def _reply_html(
+    update: Update,
+    text: str,
+    *,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
     message = update.effective_message
     if message is None:
         return
@@ -103,6 +116,7 @@ async def _reply_html(update: Update, text: str) -> None:
         text,
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
+        reply_markup=reply_markup,
     )
 
 
@@ -362,6 +376,59 @@ class Catalog:
                     lines.extend(["", f"…and {len(stats) - 20} more groups not shown."])
         await _reply_html(update, "\n".join(lines))
 
+    @staticmethod
+    def _works_text(
+        stats: Sequence[WorkStats], page: int, total_pages: int, lang: str
+    ) -> str:
+        start = (page - 1) * _WORKS_PAGE_SIZE
+        page_items = stats[start : start + _WORKS_PAGE_SIZE]
+        if lang == "zh":
+            lines = [
+                f"📚 <b>作品列表（第 {page}/{total_pages} 页，共 {len(stats)} 组）</b>",
+                "",
+            ]
+            for item in page_items:
+                raw_label = item.work if item.work is not None else "（未署名）"
+                label = escape(_truncate(raw_label, 48))
+                lines.append(
+                    f"• <b>{label}</b>：{item.quote_count} 条语录，"
+                    f"{item.audio_count} 条音频"
+                )
+        else:
+            lines = [
+                f"📚 <b>Works (page {page}/{total_pages}, {len(stats)} groups)</b>",
+                "",
+            ]
+            for item in page_items:
+                raw_label = item.work if item.work is not None else "(untitled)"
+                label = escape(_truncate(raw_label, 48))
+                lines.append(
+                    f"• <b>{label}</b>: {item.quote_count} quotes, "
+                    f"{item.audio_count} audio"
+                )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _works_keyboard(
+        page: int, total_pages: int, lang: str
+    ) -> InlineKeyboardMarkup | None:
+        if lang == "zh":
+            prev_label, next_label = "« 上一页", "下一页 »"
+        else:
+            prev_label, next_label = "« Previous", "Next »"
+        buttons: list[InlineKeyboardButton] = []
+        if page > 1:
+            buttons.append(
+                InlineKeyboardButton(prev_label, callback_data=f"works:{page - 1}")
+            )
+        if page < total_pages:
+            buttons.append(
+                InlineKeyboardButton(next_label, callback_data=f"works:{page + 1}")
+            )
+        if not buttons:
+            return None
+        return InlineKeyboardMarkup([buttons])
+
     async def works(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lang = _reply_language(update)
         args = list(context.args or [])
@@ -400,45 +467,64 @@ class Catalog:
                 else f"Page {page} does not exist (total {total_pages} pages).",
             )
             return
-        start = (page - 1) * _WORKS_PAGE_SIZE
-        page_items = stats[start : start + _WORKS_PAGE_SIZE]
-        if lang == "zh":
-            lines = [
-                f"📚 <b>作品列表（第 {page}/{total_pages} 页，共 {len(stats)} 组）</b>",
-                "",
-            ]
-            for item in page_items:
-                raw_label = item.work if item.work is not None else "（未署名）"
-                label = escape(_truncate(raw_label, 48))
-                lines.append(
-                    f"• <b>{label}</b>：{item.quote_count} 条语录，"
-                    f"{item.audio_count} 条音频"
-                )
-            nav: list[str] = []
-            if page > 1:
-                nav.append(f"上一页：/works {page - 1}")
-            if page < total_pages:
-                nav.append(f"下一页：/works {page + 1}")
-        else:
-            lines = [
-                f"📚 <b>Works (page {page}/{total_pages}, {len(stats)} groups)</b>",
-                "",
-            ]
-            for item in page_items:
-                raw_label = item.work if item.work is not None else "(untitled)"
-                label = escape(_truncate(raw_label, 48))
-                lines.append(
-                    f"• <b>{label}</b>: {item.quote_count} quotes, "
-                    f"{item.audio_count} audio"
-                )
-            nav = []
-            if page > 1:
-                nav.append(f"Previous: /works {page - 1}")
-            if page < total_pages:
-                nav.append(f"Next: /works {page + 1}")
-        if nav:
-            lines.extend(["", " · ".join(nav)])
-        await _reply_html(update, "\n".join(lines))
+        text = self._works_text(stats, page, total_pages, lang)
+        keyboard = self._works_keyboard(page, total_pages, lang)
+        await _reply_html(update, text, reply_markup=keyboard)
+
+    async def works_callback(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        query = update.callback_query
+        if query is None:
+            return
+        lang = _reply_language(update)
+        _, separator, raw_page = (query.data or "").partition(":")
+        if not separator or not raw_page.isdigit():
+            await query.answer()
+            return
+        page = int(raw_page)
+        if page < 1:
+            await query.answer(
+                "页码必须大于 0。"
+                if lang == "zh"
+                else "Page number must be greater than 0.",
+                show_alert=True,
+            )
+            return
+        stats = await asyncio.to_thread(self.store.work_stats)
+        if not stats:
+            await query.answer(
+                "语录库中还没有作品。"
+                if lang == "zh"
+                else "No works in the catalog yet.",
+                show_alert=True,
+            )
+            return
+        total_pages = max(1, (len(stats) + _WORKS_PAGE_SIZE - 1) // _WORKS_PAGE_SIZE)
+        if page > total_pages:
+            await query.answer(
+                f"第 {page} 页不存在（共 {total_pages} 页）。"
+                if lang == "zh"
+                else f"Page {page} does not exist (total {total_pages} pages).",
+                show_alert=True,
+            )
+            return
+        text = self._works_text(stats, page, total_pages, lang)
+        keyboard = self._works_keyboard(page, total_pages, lang)
+        await query.answer()
+        try:
+            await query.edit_message_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=keyboard
+                if keyboard is not None
+                else InlineKeyboardMarkup([]),
+            )
+        except BadRequest as exc:
+            if "message is not modified" in exc.message.lower():
+                return
+            raise
 
     async def chat_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat = update.effective_chat
@@ -623,6 +709,9 @@ def build_application(config: BotConfig) -> Application:
         app.add_handler(CommandHandler(("help",), catalog.help))
         app.add_handler(CommandHandler(("stats",), catalog.stats))
         app.add_handler(CommandHandler(("works",), catalog.works))
+        app.add_handler(
+            CallbackQueryHandler(catalog.works_callback, pattern=r"^works:\d+$")
+        )
         app.add_handler(CommandHandler(("random",), catalog.random_quote))
         app.add_handler(CommandHandler(("id",), catalog.chat_id))
         app.add_handler(CommandHandler(("version",), catalog.version))
@@ -705,7 +794,11 @@ async def run_bots(configs: Sequence[BotConfig]) -> None:
                 app.create_task(app.process_error(error=exc, update=None))
 
             await updater.start_polling(
-                allowed_updates=[Update.INLINE_QUERY, Update.MESSAGE],
+                allowed_updates=[
+                    Update.INLINE_QUERY,
+                    Update.MESSAGE,
+                    Update.CALLBACK_QUERY,
+                ],
                 drop_pending_updates=True,
                 error_callback=error_callback,
             )
