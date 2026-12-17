@@ -28,6 +28,12 @@ uv run subquote-bot preprocess \
   --workers 4 \
   --output config/anime
 
+# Keep only simplified Chinese subtitles from a mixed-language directory
+uv run subquote-bot preprocess \
+  --subtitles series_a/ \
+  --include-language chs \
+  --output config/anime
+
 # Use one explicit media file and output .mp3 audio cards
 uv run subquote-bot preprocess \
   --subtitles episode01.ass \
@@ -152,6 +158,106 @@ against the manifest's directory and relative CLI paths against the current
 working directory; environment variables like `$VAR` are not expanded. Missing
 path errors show the expanded path that was checked.
 
+### Subtitle language filtering
+
+When a directory mixes several language versions (for example
+`episode.chs.ass` and `episode.cht.ass`), manifest options and matching CLI
+flags let you filter files by language without listing each subtitle file.
+Both top-level and per-source settings are supported:
+
+- `include_languages`: keep only files that match at least one listed language.
+  An empty list disables the include restriction.
+- `exclude_languages`: drop files that match any listed language. Exclusions
+  take priority over inclusions.
+- `language_detection`: `"auto"` (default), `"filename"`, or `"content"`.
+
+Source fields inherit top-level values when omitted or `null`; setting a source
+field to `[]` explicitly clears top-level `include_languages` or
+`exclude_languages` to “no filter”. `language_detection` only accepts the three
+enum values (no empty-list form), and a source-level value overrides the
+top-level value.
+
+```toml
+# Generic manifest for directories containing mixed-language subtitle files
+output = "~/config/anime"
+include_languages = ["zh-Hans"]
+
+[[sources]]
+subtitles = "~/media/anime/show-a" # recursively expanded, filtered by language
+work = "Show A"
+
+[[sources]]
+subtitles = "~/media/anime/show-b"
+include_languages = ["chs", "jpn"] # aliases are normalized
+exclude_languages = ["eng"] # exclusion wins over inclusion
+
+[[sources]]
+subtitles = "~/media/anime/show-c"
+include_languages = [] # clear the top-level filter for this source
+```
+
+Language labels are matched case-insensitively after Unicode NFC normalization
+as separated tokens, never as arbitrary substrings, so title words are not
+mistaken for language tags. Labels may come from the filename stem (suffixes
+or variants such as `.chs.ass`, `name-chs.ass`, `chs_annotated.ass`,
+`chs_min_caption.ass`, `.jpn.lrc`, `.chi.2.ass`) or parent directory names
+(such as `chs/`, `BD_chs/`, `TV_cht/`). Compound labels (`chs&jap`, `jpsc`,
+`chs_cht`) describe a set of languages: inclusions match any member and
+exclusions remove files containing any excluded language.
+
+| Language | Common labels and aliases |
+| --- | --- |
+| Chinese, Simplified | `chs`, `sc`, `zhs`, `zh-Hans`, `zh_cn`, `zh-cn`, `zh-sg`, `gb`, `cn` |
+| Chinese, Traditional | `cht`, `tc`, `zht`, `zh-Hant`, `zh_tw`, `zh-tw`, `zh-hk`, `big5`, `tw` |
+| Chinese, generic | `zh`, `chi`, `zho` |
+| Japanese | `ja`, `jp`, `jpn`, `jap` |
+| Korean | `ko`, `kor`, `kr` |
+| English | `en`, `eng`, `en-us`, `en-gb` |
+| French / German / Spanish | `fr`/`fra`/`fre`, `de`/`deu`/`ger`, `es`/`spa` |
+| Russian / Arabic | `ru`/`rus`, `ar`/`ara` |
+| Portuguese / Italian | `pt`/`por`, `it`/`ita` |
+
+The three detection strategies work as follows:
+
+- `"filename"` uses only filename and parent-directory labels and does not read
+  subtitle contents.
+- `"content"` ignores filename/path labels and inspects the decoded visible text
+  of `.srt`, `.ass`, and `.lrc` files using Unicode script statistics (Han,
+  Hiragana/Katakana, Hangul, Latin, Cyrillic, Arabic, and so on). Subtitle
+  encoding (UTF-8, GBK, Big5, etc.) is never used as a language signal. A file
+  may report multiple languages (for example bilingual Chinese/English) and
+  results are deterministic. Very short or punctuation-only text is treated as
+  not detected.
+- `"auto"` (default) prefers filename/path labels and falls back to content
+  detection only when no labels are found.
+
+Content detection can reliably distinguish common language families, including
+Chinese (`zh`), Japanese with kana (`ja`), Korean (`ko`), English/Latin (`en`),
+Russian Cyrillic (`ru`), and Arabic (`ar`). It deliberately does **not** guess
+between simplified and traditional Chinese, so content-derived Chinese is
+reported as generic `zh`; simplified/traditional distinctions mainly rely on
+filename or directory labels. Generic `zh` is compatible with `zh-Hans` and
+`zh-Hant` filters, so an unlabeled Chinese file matching on content can satisfy
+`include_languages = ["zh-Hans"]` instead of silently never matching.
+All-kanji Japanese text without enough kana may be classified as Chinese.
+
+Files with no recognizable language behave explicitly: they are kept when no
+`include_languages` filter is active (unless they match an exclusion), and they
+are kept with only `exclude_languages` configured when they do not match an
+excluded label. With a non-empty `include_languages` filter, a file that cannot
+be identified by the selected strategy does not match and is excluded.
+
+Language filtering runs after recursive path expansion and before media
+matching, duplicate subtitle-filename checks, subtitle reads, cue extraction,
+and hashing. Filtered-out subtitles are never parsed; media files are never
+language-filtered. If a source has no subtitle files left after filtering,
+preprocessing fails with a clear error containing the work/source context,
+language filters, detection strategy, and original subtitles input.
+
+The CLI equivalents are repeatable/multi-value `--include-language` and
+`--exclude-language` options plus `--language-detection`; they follow the same
+semantics as manifest fields and cannot be combined with `--manifest`.
+
 ## Incremental updates and re-running
 
 `catalog.sqlite3` tracks each ingested subtitle file by its Unicode-normalized
@@ -160,10 +266,11 @@ fingerprint, and preprocessing options:
 
 - **Unchanged subtitles**: skipped immediately with zero FFmpeg calls, even if
   the subtitle file was moved to a different parent directory.
-- **Edited subtitle text, style filters, or `--work`** (same media, track, and
-  audio mode): existing clips with unchanged `(start, end)` timestamps are
-  reused directly without re-running FFmpeg, and the source's quotes are
-  atomically replaced.
+- **Edited subtitle text, style filters, language filters, or `--work`** (same
+  media, track, and audio mode): existing clips with unchanged `(start, end)`
+  timestamps are reused directly without re-running FFmpeg, and the source's
+  quotes are atomically replaced. `include_languages`, `exclude_languages`, and
+  `language_detection` are part of the stored parameter hash.
 - **New episodes or new series**: appended to `catalog.sqlite3` without
   touching existing entries. Because the database uses WAL mode, a running bot
   picks up newly committed quotes automatically without restarting.

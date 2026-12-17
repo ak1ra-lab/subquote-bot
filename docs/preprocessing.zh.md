@@ -19,6 +19,12 @@ uv run subquote-bot preprocess \
   --workers 4 \
   --output config/anime
 
+# 只保留混合语言目录中的简体中文字幕
+uv run subquote-bot preprocess \
+  --subtitles series_a/ \
+  --include-language chs \
+  --output config/anime
+
 # 显式指定单个媒体文件，输出 .mp3 音频卡片
 uv run subquote-bot preprocess \
   --subtitles episode01.ass \
@@ -105,12 +111,69 @@ include_styles = [] # 显式覆盖顶层默认值，保留全部样式
 
 清单中的 `output`、`subtitles`、`media`（字符串和列表形式）以及命令行路径参数（如 `--manifest`、`--output`、`--subtitles`、`--media` 等）均支持 `~` 与 `~user` 路径展开。清单中的相对路径仍相对于清单文件所在目录解析，命令行相对路径仍相对于当前工作目录解析；不支持也不需要展开 `$VAR` 环境变量。路径缺失时报错会显示展开后的实际路径，便于排查。
 
+### 字幕语言筛选
+
+当同一目录下混合了多个语言版本（例如 `episode.chs.ass` 与 `episode.cht.ass`）时，可以通过清单字段及对应的命令行选项直接按语言筛选文件，无需逐个列出字幕文件。顶层与每个来源均支持以下配置：
+
+- `include_languages`：只保留至少匹配列表中一种语言的文件；空列表表示不启用包含筛选。
+- `exclude_languages`：排除匹配列表中任意一种语言的文件；排除优先于包含。
+- `language_detection`：`"auto"`（默认）、`"filename"` 或 `"content"`。
+
+来源未填写或设为 `null` 的字段继承顶层配置；来源显式写 `include_languages = []` 或 `exclude_languages = []` 会把顶层配置清空为“不过滤”。`language_detection` 只接受三个枚举值（没有空列表形式），来源级取值会覆盖顶层值。
+
+```toml
+# 用于混合语言字幕目录的通用清单
+output = "~/config/anime"
+include_languages = ["zh-Hans"]
+
+[[sources]]
+subtitles = "~/media/anime/show-a" # 递归展开目录，并按语言筛选
+work = "番剧 A"
+
+[[sources]]
+subtitles = "~/media/anime/show-b"
+include_languages = ["chs", "jpn"] # 别名会自动归一化
+exclude_languages = ["eng"] # 排除优先于包含
+
+[[sources]]
+subtitles = "~/media/anime/show-c"
+include_languages = [] # 对该来源清空顶层筛选
+```
+
+语言标签在 Unicode NFC 规范化后按大小写不敏感、独立分隔词元的方式匹配，不做容易误伤标题的简单子串匹配。标签可来自文件名主干（如 `.chs.ass`、`name-chs.ass`、`chs_annotated.ass`、`chs_min_caption.ass`、`.jpn.lrc`、`.chi.2.ass` 等后缀或变体），也可来自父目录名（如 `chs/`、`BD_chs/`、`TV_cht/`）。复合标签（`chs&jap`、`jpsc`、`chs_cht`）按“包含其中这些语言标签的集合”处理：包含筛选匹配任意一项即可，排除筛选匹配任意一项即排除。
+
+| 语言 | 常见标签与别名 |
+| --- | --- |
+| 简体中文 | `chs`、`sc`、`zhs`、`zh-Hans`、`zh_cn`、`zh-cn`、`zh-sg`、`gb`、`cn` |
+| 繁体中文 | `cht`、`tc`、`zht`、`zh-Hant`、`zh_tw`、`zh-tw`、`zh-hk`、`big5`、`tw` |
+| 中文（通用） | `zh`、`chi`、`zho` |
+| 日文 | `ja`、`jp`、`jpn`、`jap` |
+| 韩文 | `ko`、`kor`、`kr` |
+| 英文 | `en`、`eng`、`en-us`、`en-gb` |
+| 法文 / 德文 / 西班牙文 | `fr`/`fra`/`fre`、`de`/`deu`/`ger`、`es`/`spa` |
+| 俄文 / 阿拉伯文 | `ru`/`rus`、`ar`/`ara` |
+| 葡萄牙文 / 意大利文 | `pt`/`por`、`it`/`ita` |
+
+三种检测策略含义如下：
+
+- `"filename"`：只使用文件名与父目录标签，不读取字幕内容。
+- `"content"`：忽略文件名/路径标签，读取 `.srt`、`.ass`、`.lrc` 解码后的可见文本，依据 Unicode 脚本统计启发式（汉字、平假名/片假名、谚文、拉丁字母、西里尔字母、阿拉伯字母等）检测语言。字幕文件编码（UTF-8、GBK、Big5 等）绝不会作为语言判断依据。每个文件可返回多种语言（例如中英双语），结果确定且可复现；文本过短或仅有符号时视为未识别。
+- `"auto"`（默认）：优先使用文件名/路径标签；未识别出任何标签时才回退到内容检测。
+
+内容检测能识别常见语言族，包括中文 `zh`、含假名的日文 `ja`、韩文 `ko`、英文/拉丁字母 `en`、西里尔俄文 `ru`、阿拉伯文 `ar` 等。它不会对简体与繁体中文伪造高置信度区分，内容检测得到的中文统一报告为通用 `zh`，简繁区分主要依赖文件名或目录标签。通用 `zh` 与 `zh-Hans` / `zh-Hant` 筛选兼容，因此未标记文件通过内容识别为中文时可以满足 `include_languages = ["zh-Hans"]`，不会出现永远无法匹配的情况。不含足够假名的全汉字日文可能被归类为中文。
+
+未识别到语言的文件行为明确：没有启用 `include_languages` 时保留（除非匹配排除项）；只配置 `exclude_languages` 且未匹配排除项时保留；配置了非空 `include_languages` 时，所选策略识别不出语言即视为不匹配而排除。
+
+语言过滤发生在递归展开路径之后，媒体匹配、重复字幕文件名检查、字幕读取、cue 提取与哈希计算之前。被过滤掉的字幕不会被解析，媒体文件不参与语言过滤。如果某个来源过滤后没有任何剩余字幕文件，预处理会抛出清晰错误，信息包含作品/来源上下文、语言过滤器、检测策略与原始 `subtitles` 输入。
+
+命令行提供可重复/多值的 `--include-language`、`--exclude-language` 以及 `--language-detection`，语义与清单字段一致，且不能与 `--manifest` 同时使用。
+
 ## 增量追加与重复执行
 
 `catalog.sqlite3` 会按经 Unicode 规范化的字幕文件名（`subtitle_name`）记录每集字幕的 SHA-256、媒体快速指纹以及预处理参数：
 
 - **字幕、媒体与参数均未变化**：直接跳过该集，不调用 FFmpeg；即使把字幕移动到其他父目录也不会重复导入。
-- **仅修改字幕文本、ASS 样式过滤或 `--work`**（媒体、音轨和音频模式未变）：按 `(start, end)` 时间段直接复用磁盘已有切片，跳过 FFmpeg，仅在单事务内原子替换该集语录。
+- **仅修改字幕文本、ASS 样式过滤、语言筛选或 `--work`**（媒体、音轨和音频模式未变）：按 `(start, end)` 时间段直接复用磁盘已有切片，跳过 FFmpeg，仅在单事务内原子替换该集语录。`include_languages`、`exclude_languages` 与 `language_detection` 都会计入参数哈希。
 - **新增剧集或新番剧**：直接追加写入 `catalog.sqlite3`，不影响已有数据；由于使用 WAL 模式，运行中的机器人无需重启即可搜到新追加的语录。
 - **`--prune`**：移除数据库中不在本次运行内的旧来源（适合搭配 `--manifest` 做声明式重建）。
 - **`--force`**：忽略指纹缓存，强制重新切片并更新。
