@@ -196,6 +196,28 @@ def inspect_ass_styles(
     ]
 
 
+def extract_subtitle_text(path: Path, encoding: str | None = None) -> str:
+    """Return visible dialogue/lyric text using the normal subtitle decoder."""
+    suffix = path.suffix.lower()
+    if suffix not in SUBTITLE_EXTENSIONS:
+        raise ValueError(f"{path}: expected an .srt, .ass or .lrc subtitle file")
+    format_name = suffix.lstrip(".")
+
+    content = decode_subtitles(path, encoding)
+    if format_name == "lrc":
+        return "\n".join(cue.text for cue in parse_lrc(content))
+
+    subtitles = _parse_ssa(path, content, format_name)
+    texts: list[str] = []
+    for event in subtitles.get_text_events():
+        text = _extract_event_text(
+            event.plaintext, unescape_html=(format_name == "srt")
+        )
+        if text:
+            texts.append(text)
+    return "\n".join(texts)
+
+
 def read_cues(
     path: Path,
     encoding: str | None = None,
