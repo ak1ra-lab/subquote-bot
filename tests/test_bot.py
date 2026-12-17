@@ -11,6 +11,7 @@ from telegram import Update
 from telegram.error import BadRequest, NetworkError
 from telegram.request import HTTPXRequest
 
+from subquote_bot import __version__
 from subquote_bot.bot import Catalog, build_application, handle_error, run_bots
 from subquote_bot.config import BotConfig, load_catalog
 
@@ -299,6 +300,7 @@ def test_slash_commands_dispatch(tmp_path: Path, monkeypatch):
                 (6, "/random 月亮", "/random"),
                 (7, "/random 不存在", "/random"),
                 (8, "/random", "/random"),
+                (9, "/version", "/version"),
             ]
             for uid, text, command in commands:
                 await app.process_update(command_update(app, uid, text, command))
@@ -308,16 +310,18 @@ def test_slash_commands_dispatch(tmp_path: Path, monkeypatch):
     assert len(registered_commands) == 2
     assert all("works" in str(commands) for commands in registered_commands)
     assert sum("works" in str(commands) for commands in registered_commands) == 2
+    assert all("version" in str(commands) for commands in registered_commands)
     assert any(
         commands.get("language_code") == "zh" for commands in registered_commands
     )
-    assert len(messages) == 8
+    assert len(messages) == 9
     assert "quote bot" in messages[0]["text"]
     assert "@test_bot" in messages[0]["text"]
     assert messages[0]["parse_mode"] == "HTML"
     assert "/stats" in messages[1]["text"]
     assert "/works [page]" in messages[1]["text"]
     assert "/random" in messages[1]["text"]
+    assert "/version" in messages[1]["text"]
     stats_text = messages[2]["text"]
     assert "Total: 2 quotes · 0 audio" in stats_text
     assert "2 works" in stats_text
@@ -331,6 +335,9 @@ def test_slash_commands_dispatch(tmp_path: Path, monkeypatch):
     assert messages[5]["parse_mode"] == "HTML"
     assert 'No quotes matched "不存在"' in messages[6]["text"]
     assert messages[7]["text"] in {"月亮 A", "太阳 B"}
+    assert "Version:" in messages[8]["text"]
+    assert __version__ in messages[8]["text"]
+    assert messages[8]["parse_mode"] == "HTML"
 
 
 def test_command_localization_admin_and_works_pagination(tmp_path: Path):
@@ -397,6 +404,17 @@ def test_command_localization_admin_and_works_pagination(tmp_path: Path):
         assert "ID information" in default_id[0][0]
         chinese_id = await invoke(catalog.chat_id, user_id=7, language_code="zh-CN")
         assert "ID 信息" in chinese_id[0][0]
+
+        english_version = await invoke(
+            catalog.version, user_id=7, language_code="en-US"
+        )
+        assert "Version:" in english_version[0][0]
+        assert __version__ in english_version[0][0]
+        chinese_version = await invoke(
+            catalog.version, user_id=7, language_code="zh-CN"
+        )
+        assert "版本" in chinese_version[0][0]
+        assert __version__ in chinese_version[0][0]
 
         page1 = await invoke(catalog.works, args=("1",), language_code="zh-CN")
         page1_text = page1[0][0]

@@ -29,6 +29,7 @@ from telegram.ext import (
     InlineQueryHandler,
 )
 
+from subquote_bot import __version__
 from subquote_bot.audio import AudioUploader
 from subquote_bot.config import BotConfig, CatalogConfig, Quote
 from subquote_bot.store import IndexedQuote, QuoteStore, open_quote_store
@@ -44,6 +45,7 @@ _BOT_COMMANDS_ZH: tuple[tuple[str, str], ...] = (
     ("works", "分页浏览作品列表"),
     ("random", "随机发送一条语录（可加关键词）"),
     ("id", "查看当前 chat ID 与用户 ID"),
+    ("version", "查看机器人版本"),
 )
 
 _BOT_COMMANDS_EN: tuple[tuple[str, str], ...] = (
@@ -53,6 +55,7 @@ _BOT_COMMANDS_EN: tuple[tuple[str, str], ...] = (
     ("works", "Browse works by page"),
     ("random", "Send a random quote (optional keywords)"),
     ("id", "Show current chat ID and your user ID"),
+    ("version", "Show bot version"),
 )
 
 __all__ = [
@@ -261,7 +264,8 @@ class Catalog:
                 "/stats — 查看语录库统计\n"
                 "/works [页码] — 分页浏览作品列表\n"
                 "/random [关键词] — 随机发送一条语录（可筛选）\n"
-                "/id — 查看当前 chat ID 与你的 user ID"
+                "/id — 查看当前 chat ID 与你的 user ID\n"
+                "/version — 查看机器人版本"
             )
         else:
             text = (
@@ -276,7 +280,8 @@ class Catalog:
                 "/stats — Show catalog statistics\n"
                 "/works [page] — Browse works by page\n"
                 "/random [keywords] — Send a random quote (optional filters)\n"
-                "/id — Show the current chat ID and your user ID"
+                "/id — Show the current chat ID and your user ID\n"
+                "/version — Show the bot version"
             )
         await _reply_html(update, text)
 
@@ -459,6 +464,14 @@ class Catalog:
             )
         await _reply_html(update, "\n".join(lines))
 
+    async def version(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        version = escape(__version__)
+        if _reply_language(update) == "zh":
+            text = f"🤖 <b>subquote-bot</b>\n版本：<code>{version}</code>"
+        else:
+            text = f"🤖 <b>subquote-bot</b>\nVersion: <code>{version}</code>"
+        await _reply_html(update, text)
+
     @staticmethod
     async def _send_quote_audio(
         context: ContextTypes.DEFAULT_TYPE,
@@ -612,6 +625,7 @@ def build_application(config: BotConfig) -> Application:
         app.add_handler(CommandHandler(("works",), catalog.works))
         app.add_handler(CommandHandler(("random",), catalog.random_quote))
         app.add_handler(CommandHandler(("id",), catalog.chat_id))
+        app.add_handler(CommandHandler(("version",), catalog.version))
         for language_code, commands in (
             (None, _BOT_COMMANDS_EN),
             ("zh", _BOT_COMMANDS_ZH),
