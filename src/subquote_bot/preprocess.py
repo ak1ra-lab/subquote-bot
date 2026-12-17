@@ -238,6 +238,7 @@ class PreprocessManifest(BaseModel):
 
 
 def load_preprocess_manifest(path: Path) -> PreprocessManifest:
+    path = path.expanduser()
     if not path.is_file():
         raise ValueError(f"Manifest file not found: {path}")
     return PreprocessManifest.model_validate(read_document(path))
@@ -249,7 +250,8 @@ def expand_subtitle_paths(
     extensions: Collection[str] | None = None,
 ) -> list[Path]:
     """Expand subtitle files and directories (recursively) into a deduplicated list."""
-    items = [subtitles] if isinstance(subtitles, Path) else list(subtitles)
+    raw_items = [subtitles] if isinstance(subtitles, Path) else list(subtitles)
+    items = [item.expanduser() for item in raw_items]
     if not items:
         raise ValueError("Provide at least one subtitle file or directory")
 
@@ -412,7 +414,8 @@ def resolve_media_pairs(
                 pairs.append((subtitle, matched.resolve()))
         return pairs
 
-    media_inputs = [media] if isinstance(media, Path) else list(media)
+    raw_media_inputs = [media] if isinstance(media, Path) else list(media)
+    media_inputs = [item.expanduser() for item in raw_media_inputs]
     if not media_inputs:
         raise ValueError("Provide at least one media file or directory")
     for item in media_inputs:
@@ -919,7 +922,7 @@ def preprocess(
 ) -> Path:
     if workers < 1:
         raise ValueError("--workers must be 1 or greater")
-    output = output.resolve()
+    output = output.expanduser().resolve()
     _validate_output_dir(output)
     prepared_sources = _prepare_sources(
         subtitles=subtitles,
@@ -944,7 +947,7 @@ def _resolve_manifest_paths(raw: str | Sequence[str], base_dir: Path) -> list[Pa
     values = [raw] if isinstance(raw, str) else list(raw)
     paths: list[Path] = []
     for value in values:
-        path = Path(value)
+        path = Path(value).expanduser()
         paths.append(path if path.is_absolute() else base_dir / path)
     return paths
 
@@ -959,14 +962,14 @@ def preprocess_manifest(
 ) -> Path:
     if workers < 1:
         raise ValueError("--workers must be 1 or greater")
-    resolved_manifest = manifest.resolve()
+    resolved_manifest = manifest.expanduser().resolve()
     parsed = load_preprocess_manifest(resolved_manifest)
     manifest_dir = resolved_manifest.parent
 
     if output is not None:
-        target_output = output.resolve()
+        target_output = output.expanduser().resolve()
     elif parsed.output is not None:
-        configured = Path(parsed.output)
+        configured = Path(parsed.output).expanduser()
         target_output = (
             configured.resolve()
             if configured.is_absolute()

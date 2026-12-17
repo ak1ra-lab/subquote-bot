@@ -3,6 +3,7 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,12 @@ from subquote_bot import preprocess as preprocess_module
 from subquote_bot.bot import build_application
 from subquote_bot.cli import main
 from subquote_bot.config import BotConfig, Quote, load_catalog
-from subquote_bot.preprocess import match_media, preprocess, preprocess_manifest
+from subquote_bot.preprocess import (
+    match_media,
+    preprocess,
+    preprocess_manifest,
+    resolve_media_pairs,
+)
 from subquote_bot.store import CATALOG_DB_FILENAME, connect_catalog_db, open_quote_store
 
 DIALOGUE_SRT = """1
@@ -66,6 +72,15 @@ def make_tone_wav(path: Path, frequencies: tuple[int, ...] = (440, 880)) -> Path
                 ),
             )
             wav.writeframes(samples.tobytes())
+    return path
+
+
+def write_srt_subtitle(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f"1\n00:00:00,200 --> 00:00:00,700\n{text}\n",
+        encoding="utf-8",
+    )
     return path
 
 
@@ -804,3 +819,151 @@ def test_preprocess_manifest_per_source_styles_and_prune(tmp_path: Path):
     db_path_yaml = preprocess_manifest(manifest=no_out_manifest, output=override_out)
     assert db_path_yaml == (override_out / CATALOG_DB_FILENAME).resolve()
     assert len(load_all_quotes(db_path_yaml)) == 2
+
+
+def test_expanduser_manifest_and_cli_paths(
+    audio: Path, tmp_path: Path, monkeypatch, capsys
+):
+    home = tmp_path / "home"
+    (home / "media").mkdir(parents=True)
+    write_srt_subtitle(home / "subs" / "Show.E01.chs.srt", "Expanded path line")
+    shutil.copy(audio, home / "media" / "Show.E01.wav")
+    monkeypatch.setenv("HOME", str(home))
+
+    manifest = tmp_path / "manifest.toml"
+    manifest.write_text(
+        'output = "~/catalog"\n\n'
+        "[[sources]]\n"
+        'subtitles = "~/subs"\n'
+        'media = "~/media"\n'
+        'work = "Home"\n',
+        encoding="utf-8",
+    )
+    db_path = preprocess_manifest(manifest=manifest)
+    assert db_path == (home / "catalog" / CATALOG_DB_FILENAME).resolve()
+    assert [q.text for q in load_all_quotes(db_path)] == ["Expanded path line"]
+
+    manifest.write_text(
+        'output = "~/catalog-list"\n\n'
+        "[[sources]]\n"
+        'subtitles = ["~/subs"]\n'
+        'media = ["~/media"]\n'
+        'work = "Home List"\n',
+        encoding="utf-8",
+    )
+    db_path_list = preprocess_manifest(manifest=manifest)
+    assert db_path_list == (home / "catalog-list" / CATALOG_DB_FILENAME).resolve()
+    assert [q.text for q in load_all_quotes(db_path_list)] == ["Expanded path line"]
+
+    cli_out = home / "cli-out"
+    main(
+        [
+            "preprocess",
+            "--subtitles",
+            "~/subs",
+            "--media",
+            "~/media",
+            "--output",
+            "~/cli-out",
+            "--work",
+            "CLI Home",
+        ]
+    )
+    assert (cli_out / CATALOG_DB_FILENAME).is_file()
+    assert "Wrote " in capsys.readouterr().out
+
+    home_manifest = home / "manifest.toml"
+    home_manifest.write_text(
+        '[[sources]]\nsubtitles = "subs"\nwork = "Manifest Home"\n',
+        encoding="utf-8",
+    )
+    main(
+        [
+            "preprocess",
+            "--manifest",
+            "~/manifest.toml",
+            "--output",
+            "~/cli-manifest-out",
+        ]
+    )
+    assert (home / "cli-manifest-out" / CATALOG_DB_FILENAME).is_file()
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(
+            [
+                "preprocess",
+                "--subtitles",
+                "~/missing-subquote.srt",
+                "--output",
+                str(tmp_path / "missing-out"),
+            ]
+        )
+    assert exit_info.value.code == 2
+    err = capsys.readouterr().err
+    assert str(home / "missing-subquote.srt") in err
+    assert "~" not in err
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(
+            [
+                "preprocess",
+                "--subtitles",
+                "~/subs",
+                "--media",
+                "~/missing-media.mkv",
+                "--output",
+                str(tmp_path / "missing-media-out"),
+            ]
+        )
+    assert exit_info.value.code == 2
+    err = capsys.readouterr().err
+    assert str(home / "missing-media.mkv") in err
+    assert "~" not in err
+
+
+def test_expanduser_tilde_user_paths_isolated(tmp_path: Path, monkeypatch, capsys):
+    real_expanduser = os.path.expanduser
+    fake_home = tmp_path / "other-home"
+
+    def fake_expanduser(path: str) -> str:
+        if path == "~testuser":
+            return str(fake_home)
+        return real_expanduser(path)
+
+    monkeypatch.setattr(os.path, "expanduser", fake_expanduser)
+
+    write_srt_subtitle(fake_home / "subs" / "Show.chs.srt", "Tilde user line")
+    media_dir = fake_home / "media"
+    media_dir.mkdir(parents=True)
+    media = media_dir / "Show.chs.mkv"
+    media.write_bytes(b"")
+
+    manifest = tmp_path / "manifest.toml"
+    manifest.write_text(
+        'output = "~testuser/catalog"\n\n'
+        "[[sources]]\n"
+        'subtitles = "~testuser/subs"\n'
+        'work = "Tilde User"\n',
+        encoding="utf-8",
+    )
+    db_path = preprocess_manifest(manifest=manifest)
+    assert db_path == (fake_home / "catalog" / CATALOG_DB_FILENAME).resolve()
+    assert [q.text for q in load_all_quotes(db_path)] == ["Tilde user line"]
+
+    # Media path expansion also handles ~user directories.
+    sub = fake_home / "subs" / "Show.chs.srt"
+    pairs = resolve_media_pairs([sub], Path("~testuser/media"))
+    assert pairs == [(sub, media.resolve())]
+
+    main(
+        [
+            "preprocess",
+            "--subtitles",
+            "~testuser/subs",
+            "--output",
+            "~testuser/cli-out",
+        ]
+    )
+    assert "Wrote " in capsys.readouterr().out
+    assert (fake_home / "cli-out" / CATALOG_DB_FILENAME).is_file()
