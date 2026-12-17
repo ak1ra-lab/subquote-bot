@@ -40,6 +40,13 @@ class BotLogFormatter(logging.Formatter):
         return message
 
 
+def _user_path(value: str) -> Path:
+    try:
+        return Path(value).expanduser()
+    except RuntimeError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def _add_style_filter_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--include-style",
@@ -71,7 +78,7 @@ def create_parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="Start the bot or check its configuration")
     run.add_argument(
         "--config",
-        type=Path,
+        type=_user_path,
         required=True,
         help="TOML, YAML, JSON configuration file or catalog.sqlite3",
     )
@@ -98,12 +105,12 @@ def create_parser() -> argparse.ArgumentParser:
     prepare_input.add_argument(
         "--subtitles",
         nargs="+",
-        type=Path,
+        type=_user_path,
         help="One or more SRT, ASS or LRC files or directories (searched recursively)",
     )
     prepare_input.add_argument(
         "--manifest",
-        type=Path,
+        type=_user_path,
         help="TOML, YAML or JSON manifest defining subtitle sources and options",
     )
     prepare.add_argument(
@@ -114,7 +121,7 @@ def create_parser() -> argparse.ArgumentParser:
     prepare.add_argument(
         "--media",
         nargs="+",
-        type=Path,
+        type=_user_path,
         help="Local media files or directories (default: auto-match beside subtitles)",
     )
     prepare.add_argument(
@@ -151,7 +158,7 @@ def create_parser() -> argparse.ArgumentParser:
     )
     prepare.add_argument(
         "--output",
-        type=Path,
+        type=_user_path,
         default=None,
         help="Output catalog directory (required unless set in --manifest)",
     )
@@ -163,7 +170,7 @@ def create_parser() -> argparse.ArgumentParser:
     styles.add_argument(
         "paths",
         nargs="+",
-        type=Path,
+        type=_user_path,
         metavar="PATH",
         help="One or more .ass files or directories (searched recursively)",
     )
@@ -182,7 +189,7 @@ def create_parser() -> argparse.ArgumentParser:
     )
     stats.add_argument(
         "--catalog",
-        type=Path,
+        type=_user_path,
         required=True,
         help="Catalog directory, config file, or catalog.sqlite3 path",
     )
@@ -192,7 +199,7 @@ def create_parser() -> argparse.ArgumentParser:
     )
     sources.add_argument(
         "--catalog",
-        type=Path,
+        type=_user_path,
         required=True,
         help="Catalog directory, config file, or catalog.sqlite3 path",
     )
@@ -203,7 +210,7 @@ def create_parser() -> argparse.ArgumentParser:
     )
     export.add_argument(
         "--catalog",
-        type=Path,
+        type=_user_path,
         required=True,
         help="Catalog directory, config file, or catalog.sqlite3 path",
     )
@@ -219,7 +226,7 @@ def create_parser() -> argparse.ArgumentParser:
     )
     export.add_argument(
         "--output",
-        type=Path,
+        type=_user_path,
         help="Write to this file instead of stdout (use - for stdout)",
     )
 
@@ -228,7 +235,7 @@ def create_parser() -> argparse.ArgumentParser:
     )
     verify.add_argument(
         "--catalog",
-        type=Path,
+        type=_user_path,
         required=True,
         help="Catalog directory, config file, or catalog.sqlite3 path",
     )
@@ -238,7 +245,7 @@ def create_parser() -> argparse.ArgumentParser:
     )
     remove.add_argument(
         "--catalog",
-        type=Path,
+        type=_user_path,
         required=True,
         help="Catalog directory, config file, or catalog.sqlite3 path",
     )
@@ -253,7 +260,7 @@ def create_parser() -> argparse.ArgumentParser:
     )
     gc.add_argument(
         "--catalog",
-        type=Path,
+        type=_user_path,
         required=True,
         help="Catalog directory, config file, or catalog.sqlite3 path",
     )
