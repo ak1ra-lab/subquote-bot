@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
+### Added
+
+- Subtitle language filtering for `preprocess` manifests and CLI, including
+  `include_languages`/`exclude_languages`/`language_detection` settings,
+  `--include-language`/`--exclude-language`/`--language-detection` options,
+  filename/path label aliases, and deterministic Unicode script content
+  detection.
+- Generic glob-style subtitle path filtering for `preprocess` manifests and
+  CLI with `include_paths`/`exclude_paths`,
+  `--include-path`/`--exclude-path`, basename and POSIX relative-path matching,
+  NFC normalization, and globstar `**` semantics.
+- `~` and `~user` path expansion for manifest `output`/`subtitles`/`media`
+  fields and CLI path arguments.
+- Localized `/version` slash command showing the running package version.
+- Inline Previous/Next buttons for `/works` pagination that edit the reply in
+  place instead of requiring `/works <page>`.
+
+### Fixed
+
+- Reject `url_prefix` values containing query strings or fragments for all
+  catalog configurations.
+- Unblock concurrent local-clip upload waiters when the owning upload is
+  cancelled.
+- Forward `UPLOAD_CHAT_ID` into the Docker Compose container.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added
@@ -114,7 +141,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Offline `--check` validation, Docker Compose setup, and bilingual English and
   Simplified Chinese documentation.
 
-[Unreleased]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.1.0...v0.2.0
