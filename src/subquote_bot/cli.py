@@ -64,6 +64,29 @@ def _add_style_filter_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_language_filter_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--include-language",
+        action="extend",
+        nargs="+",
+        metavar="LANGUAGE",
+        help="Only keep subtitle files matching language alias LANGUAGE",
+    )
+    parser.add_argument(
+        "--exclude-language",
+        action="extend",
+        nargs="+",
+        metavar="LANGUAGE",
+        help="Skip subtitle files matching language alias LANGUAGE",
+    )
+    parser.add_argument(
+        "--language-detection",
+        choices=("auto", "filename", "content"),
+        default=None,
+        help="Language label strategy: auto, filename, or content (default: auto)",
+    )
+
+
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Telegram inline quote bot",
@@ -118,6 +141,7 @@ def create_parser() -> argparse.ArgumentParser:
         help="Override subtitle encoding (default: auto-detect)",
     )
     _add_style_filter_options(prepare)
+    _add_language_filter_options(prepare)
     prepare.add_argument(
         "--media",
         nargs="+",
@@ -330,6 +354,9 @@ def run_preprocess(args: argparse.Namespace) -> None:
                 ("--subtitle-encoding", args.subtitle_encoding),
                 ("--include-style", args.include_style),
                 ("--exclude-style", args.exclude_style),
+                ("--include-language", args.include_language),
+                ("--exclude-language", args.exclude_language),
+                ("--language-detection", args.language_detection),
                 ("--audio-track", args.audio_track),
                 ("--audio-mode", args.audio_mode),
                 ("--work", args.work),
@@ -359,6 +386,11 @@ def run_preprocess(args: argparse.Namespace) -> None:
             subtitle_encoding=args.subtitle_encoding,
             include_styles=args.include_style,
             exclude_styles=args.exclude_style,
+            include_languages=args.include_language,
+            exclude_languages=args.exclude_language,
+            language_detection=(
+                "auto" if args.language_detection is None else args.language_detection
+            ),
             audio_mode="voice" if args.audio_mode is None else args.audio_mode,
             work=args.work,
             force=args.force,

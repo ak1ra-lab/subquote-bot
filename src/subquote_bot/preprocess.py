@@ -30,6 +30,10 @@ from subquote_bot.config import (
     read_document,
     search_key,
 )
+from subquote_bot.languages import (
+    LanguageDetection,
+    filter_subtitle_paths,
+)
 from subquote_bot.store import (
     CATALOG_DB_FILENAME,
     QuoteInput,
@@ -212,6 +216,9 @@ class ManifestSource(BaseModel):
     subtitle_encoding: NonEmpty | None = None
     include_styles: list[NonEmpty] | None = None
     exclude_styles: list[NonEmpty] | None = None
+    include_languages: list[NonEmpty] | None = None
+    exclude_languages: list[NonEmpty] | None = None
+    language_detection: LanguageDetection | None = None
     audio_track: int | None = Field(default=None, ge=0)
     audio_mode: AudioMode | None = None
     work: NonEmpty | None = None
@@ -232,6 +239,9 @@ class PreprocessManifest(BaseModel):
     subtitle_encoding: NonEmpty | None = None
     include_styles: list[NonEmpty] = Field(default_factory=list)
     exclude_styles: list[NonEmpty] = Field(default_factory=list)
+    include_languages: list[NonEmpty] = Field(default_factory=list)
+    exclude_languages: list[NonEmpty] = Field(default_factory=list)
+    language_detection: LanguageDetection = "auto"
     audio_track: int = Field(default=0, ge=0)
     audio_mode: AudioMode = "voice"
     sources: list[ManifestSource] = Field(min_length=1)
@@ -470,11 +480,17 @@ def _params_hash(
     audio_mode: AudioMode | None,
     work: str | None,
     episode: str | None,
+    include_languages: Sequence[str] | None = None,
+    exclude_languages: Sequence[str] | None = None,
+    language_detection: str = "auto",
 ) -> str:
     payload = {
         "subtitle_encoding": subtitle_encoding,
         "include_styles": list(include_styles or ()),
         "exclude_styles": list(exclude_styles or ()),
+        "include_languages": list(include_languages or ()),
+        "exclude_languages": list(exclude_languages or ()),
+        "language_detection": language_detection,
         "audio_track": audio_track,
         "audio_mode": audio_mode,
         "work": work,
@@ -621,6 +637,9 @@ def _prepare_sources(
     subtitle_encoding: str | None = None,
     include_styles: Sequence[str] | None = None,
     exclude_styles: Sequence[str] | None = None,
+    include_languages: Sequence[str] | None = None,
+    exclude_languages: Sequence[str] | None = None,
+    language_detection: LanguageDetection = "auto",
     audio_mode: AudioMode = "voice",
     work: str | None = None,
     seen_names: set[str] | None = None,
@@ -633,7 +652,25 @@ def _prepare_sources(
     if work is not None and not work_override:
         raise ValueError("--work cannot be empty")
 
+    subtitle_inputs = [subtitles] if isinstance(subtitles, Path) else list(subtitles)
     subtitle_paths = expand_subtitle_paths(subtitles)
+    subtitle_paths = filter_subtitle_paths(
+        subtitle_paths,
+        include_languages=include_languages,
+        exclude_languages=exclude_languages,
+        language_detection=language_detection,
+        subtitle_encoding=subtitle_encoding,
+        path_inputs=subtitle_inputs,
+    )
+    if not subtitle_paths:
+        raise ValueError(
+            "No subtitle files remain after language filtering "
+            f"(work={work!r}, "
+            f"include_languages={list(include_languages or ())!r}, "
+            f"exclude_languages={list(exclude_languages or ())!r}, "
+            f"language_detection={language_detection!r}, "
+            f"subtitles={[str(item) for item in subtitle_inputs]!r})"
+        )
     pairs = resolve_media_pairs(subtitle_paths, media)
 
     prepared_sources: list[PreparedSource] = []
@@ -700,6 +737,9 @@ def _prepare_sources(
                     subtitle_encoding=subtitle_encoding,
                     include_styles=include_styles,
                     exclude_styles=exclude_styles,
+                    include_languages=include_languages,
+                    exclude_languages=exclude_languages,
+                    language_detection=language_detection,
                     audio_track=source_audio_track,
                     audio_mode=source_audio_mode,
                     work=resolved_work,
@@ -914,6 +954,9 @@ def preprocess(
     subtitle_encoding: str | None = None,
     include_styles: Sequence[str] | None = None,
     exclude_styles: Sequence[str] | None = None,
+    include_languages: Sequence[str] | None = None,
+    exclude_languages: Sequence[str] | None = None,
+    language_detection: LanguageDetection = "auto",
     audio_mode: AudioMode = "voice",
     work: str | None = None,
     force: bool = False,
@@ -931,6 +974,9 @@ def preprocess(
         subtitle_encoding=subtitle_encoding,
         include_styles=include_styles,
         exclude_styles=exclude_styles,
+        include_languages=include_languages,
+        exclude_languages=exclude_languages,
+        language_detection=language_detection,
         audio_mode=audio_mode,
         work=work,
     )
@@ -1012,6 +1058,21 @@ def preprocess_manifest(
                     entry.exclude_styles
                     if entry.exclude_styles is not None
                     else parsed.exclude_styles
+                ),
+                include_languages=(
+                    entry.include_languages
+                    if entry.include_languages is not None
+                    else parsed.include_languages
+                ),
+                exclude_languages=(
+                    entry.exclude_languages
+                    if entry.exclude_languages is not None
+                    else parsed.exclude_languages
+                ),
+                language_detection=(
+                    entry.language_detection
+                    if entry.language_detection is not None
+                    else parsed.language_detection
                 ),
                 audio_mode=(
                     entry.audio_mode

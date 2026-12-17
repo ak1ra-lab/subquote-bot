@@ -18,6 +18,7 @@ from subquote_bot.bot import build_application
 from subquote_bot.cli import main
 from subquote_bot.config import BotConfig, Quote, load_catalog
 from subquote_bot.preprocess import (
+    _params_hash,
     match_media,
     preprocess,
     preprocess_manifest,
@@ -72,6 +73,19 @@ def make_tone_wav(path: Path, frequencies: tuple[int, ...] = (440, 880)) -> Path
                 ),
             )
             wav.writeframes(samples.tobytes())
+    return path
+
+
+def write_ass_subtitle(path: Path, text: str, *, style: str = "Default") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        f"Dialogue: 0,0:00:00.10,0:00:01.00,{style},,0,0,0,,{text}\n",
+        encoding="utf-8",
+    )
     return path
 
 
@@ -819,6 +833,234 @@ def test_preprocess_manifest_per_source_styles_and_prune(tmp_path: Path):
     db_path_yaml = preprocess_manifest(manifest=no_out_manifest, output=override_out)
     assert db_path_yaml == (override_out / CATALOG_DB_FILENAME).resolve()
     assert len(load_all_quotes(db_path_yaml)) == 2
+
+
+def test_preprocess_manifest_language_filter_mixed_directory(tmp_path: Path):
+    subs = tmp_path / "subs"
+    write_ass_subtitle(subs / "Show.E01.chs.ass", "简体台词")
+    write_ass_subtitle(subs / "Show.E02.cht.ass", "繁體台詞")
+    write_ass_subtitle(subs / "season3" / "Show.E03.jpn.ass", "日本語の台詞です")
+    write_ass_subtitle(subs / "Show.E04.eng.ass", "English dialogue line")
+    write_ass_subtitle(subs / "Show.E05.ass", "Unlabeled english dialogue")
+
+    manifest = tmp_path / "manifest.toml"
+
+    # Top-level include_languages filters a mixed directory recursively.
+    manifest.write_text(
+        'output = "out_chs"\n'
+        'include_languages = ["chs"]\n\n'
+        "[[sources]]\n"
+        'subtitles = "subs"\n'
+        'work = "Mixed"\n',
+        encoding="utf-8",
+    )
+    db_chs = preprocess_manifest(manifest=manifest)
+    assert db_chs == (tmp_path / "out_chs" / CATALOG_DB_FILENAME).resolve()
+    assert [q.text for q in load_all_quotes(db_chs)] == ["简体台词"]
+
+    # Source-level include_languages overrides the top-level list.
+    manifest.write_text(
+        'output = "out_cht"\n'
+        'include_languages = ["chs"]\n\n'
+        "[[sources]]\n"
+        'subtitles = "subs"\n'
+        'include_languages = ["cht"]\n'
+        'work = "Traditional"\n',
+        encoding="utf-8",
+    )
+    db_cht = preprocess_manifest(manifest=manifest)
+    assert [q.text for q in load_all_quotes(db_cht)] == ["繁體台詞"]
+
+    # Source-level [] clears the top-level include filter.
+    manifest.write_text(
+        'output = "out_clear"\n'
+        'include_languages = ["chs"]\n\n'
+        "[[sources]]\n"
+        'subtitles = "subs"\n'
+        "include_languages = []\n"
+        'work = "All"\n',
+        encoding="utf-8",
+    )
+    db_clear = preprocess_manifest(manifest=manifest)
+    assert [q.text for q in load_all_quotes(db_clear)] == [
+        "简体台词",
+        "繁體台詞",
+        "English dialogue line",
+        "Unlabeled english dialogue",
+        "日本語の台詞です",
+    ]
+
+    # Alias normalization, exclude priority, and source-level exclude override.
+    manifest.write_text(
+        'output = "out_mixed"\n'
+        'include_languages = ["zh-Hans", "ja"]\n'
+        'exclude_languages = ["jpn"]\n\n'
+        "[[sources]]\n"
+        'subtitles = "subs"\n'
+        "exclude_languages = []\n"
+        'work = "Aliases"\n',
+        encoding="utf-8",
+    )
+    db_mixed = preprocess_manifest(manifest=manifest)
+    assert [q.text for q in load_all_quotes(db_mixed)] == [
+        "简体台词",
+        "日本語の台詞です",
+    ]
+
+    manifest.write_text(
+        'output = "out_exclude_override"\n'
+        'include_languages = ["zh-Hans", "ja"]\n\n'
+        "[[sources]]\n"
+        'subtitles = "subs"\n'
+        'exclude_languages = ["ja"]\n'
+        'work = "Excluded"\n',
+        encoding="utf-8",
+    )
+    db_excluded = preprocess_manifest(manifest=manifest)
+    assert [q.text for q in load_all_quotes(db_excluded)] == ["简体台词"]
+
+
+def test_preprocess_manifest_language_detection_inheritance_and_empty_error(
+    tmp_path: Path,
+):
+    subs = tmp_path / "unlabeled"
+    write_ass_subtitle(
+        subs / "Show.E01.ass",
+        "等雨停了我们就出发，窗外又下雨了，风把夏天吹回来了。",
+    )
+    write_ass_subtitle(
+        subs / "Show.E02.ass",
+        "The quick brown fox jumps over the lazy dog.",
+    )
+    manifest = tmp_path / "manifest.toml"
+
+    # Top-level language_detection is inherited by sources.
+    manifest.write_text(
+        'output = "out_content"\n'
+        'include_languages = ["zh-Hans"]\n'
+        'language_detection = "content"\n\n'
+        "[[sources]]\n"
+        'subtitles = "unlabeled"\n'
+        'work = "Detected"\n',
+        encoding="utf-8",
+    )
+    db_content = preprocess_manifest(manifest=manifest)
+    assert [q.text for q in load_all_quotes(db_content)] == [
+        "等雨停了我们就出发，窗外又下雨了，风把夏天吹回来了。"
+    ]
+
+    # Source-level language_detection overrides the top-level strategy.
+    manifest.write_text(
+        'output = "out_empty"\n'
+        'include_languages = ["zh-Hans"]\n'
+        'language_detection = "content"\n\n'
+        "[[sources]]\n"
+        'subtitles = "unlabeled"\n'
+        'language_detection = "filename"\n'
+        'work = "Filename Only"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as exc_info:
+        preprocess_manifest(manifest=manifest)
+    message = str(exc_info.value)
+    assert "No subtitle files remain after language filtering" in message
+    assert "work='Filename Only'" in message
+    assert "include_languages=['zh-Hans']" in message
+    assert "exclude_languages=[]" in message
+    assert "language_detection='filename'" in message
+    assert str(subs) in message
+    assert not (tmp_path / "out_empty").exists()
+
+
+def test_language_filter_before_media_matching_and_excluded_reads(
+    audio: Path, tmp_path: Path
+):
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    shutil.copy(audio, media_dir / "Show.E01.wav")
+    subs = tmp_path / "subs"
+    selected = write_srt_subtitle(subs / "Show.E01.chs.srt", "Selected line")
+    assert selected.is_file()
+    # This file has neither a matching media file nor valid subtitle content;
+    # being filtered out first must prevent both errors from surfacing.
+    (subs / "Show.E02.cht.srt").write_text("not a subtitle", encoding="utf-8")
+
+    output = tmp_path / "filtered-media"
+    db_path = preprocess(
+        subtitles=subs,
+        media=media_dir,
+        output=output,
+        include_languages=["chs"],
+        work="Filtered",
+    )
+    assert [q.text for q in load_all_quotes(db_path)] == ["Selected line"]
+
+
+def test_language_filter_preserves_duplicate_check_and_parent_dir_tags(
+    tmp_path: Path,
+):
+    root = tmp_path / "dups"
+    write_ass_subtitle(root / "a" / "Show.chs.ass", "First line")
+    write_ass_subtitle(root / "b" / "Show.chs.ass", "Second line")
+    with pytest.raises(ValueError, match="Duplicate subtitle filename"):
+        preprocess(
+            subtitles=root,
+            output=tmp_path / "dup-out",
+            include_languages=["chs"],
+        )
+
+    parent_root = tmp_path / "parent_tags"
+    write_ass_subtitle(parent_root / "BD_chs" / "Show.ass", "Simplified line")
+    write_ass_subtitle(parent_root / "TV_cht" / "Show.ass", "Traditional line")
+    db_path = preprocess(
+        subtitles=parent_root,
+        output=tmp_path / "parent-out",
+        include_languages=["chs"],
+    )
+    assert [q.text for q in load_all_quotes(db_path)] == ["Simplified line"]
+
+
+def test_preprocess_empty_after_language_filter_error(tmp_path: Path):
+    subs = tmp_path / "only_cht"
+    write_ass_subtitle(subs / "Show.cht.ass", "繁體台詞")
+    output = tmp_path / "out"
+    with pytest.raises(ValueError) as exc_info:
+        preprocess(
+            subtitles=subs,
+            output=output,
+            include_languages=["chs"],
+            exclude_languages=["ja"],
+            language_detection="filename",
+            work="My Work",
+        )
+    message = str(exc_info.value)
+    assert "No subtitle files remain after language filtering" in message
+    assert "work='My Work'" in message
+    assert "include_languages=['chs']" in message
+    assert "exclude_languages=['ja']" in message
+    assert "language_detection='filename'" in message
+    assert str(subs) in message
+    assert not output.exists()
+
+
+def test_params_hash_changes_with_language_configuration():
+    base = {
+        "subtitle_encoding": None,
+        "include_styles": None,
+        "exclude_styles": None,
+        "audio_track": None,
+        "audio_mode": None,
+        "work": None,
+        "episode": None,
+    }
+    default = _params_hash(**base)
+    hashes = {
+        default,
+        _params_hash(**base, include_languages=["chs"]),
+        _params_hash(**base, exclude_languages=["cht"]),
+        _params_hash(**base, language_detection="content"),
+    }
+    assert len(hashes) == 4
 
 
 def test_expanduser_manifest_and_cli_paths(

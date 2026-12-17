@@ -2,6 +2,7 @@ import unicodedata
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from subquote_bot.languages import (
     detect_path_languages,
@@ -11,6 +12,7 @@ from subquote_bot.languages import (
     filter_subtitle_paths,
     normalize_language_filters,
 )
+from subquote_bot.preprocess import ManifestSource, PreprocessManifest
 
 
 def write_ass(path: Path, text: str) -> Path:
@@ -39,6 +41,100 @@ def write_lrc(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"[00:00.20]{text}\n[00:01.00]\n", encoding="utf-8")
     return path
+
+
+def test_manifest_language_fields_and_defaults():
+    manifest = PreprocessManifest.model_validate({"sources": [{"subtitles": "subs"}]})
+    assert manifest.include_languages == []
+    assert manifest.exclude_languages == []
+    assert manifest.language_detection == "auto"
+    source = manifest.sources[0]
+    assert source.include_languages is None
+    assert source.exclude_languages is None
+    assert source.language_detection is None
+
+    source_model = ManifestSource.model_validate({"subtitles": "subs"})
+    assert source_model.include_languages is None
+    assert source_model.exclude_languages is None
+    assert source_model.language_detection is None
+
+
+def test_manifest_language_fields_parse_and_source_empty_list_override():
+    manifest = PreprocessManifest.model_validate(
+        {
+            "include_languages": ["chs", "ja"],
+            "exclude_languages": ["cht"],
+            "language_detection": "content",
+            "sources": [
+                {"subtitles": "subs/a"},
+                {
+                    "subtitles": "subs/b",
+                    "include_languages": [],
+                    "exclude_languages": [],
+                    "language_detection": "filename",
+                },
+            ],
+        }
+    )
+    assert manifest.include_languages == ["chs", "ja"]
+    assert manifest.exclude_languages == ["cht"]
+    assert manifest.language_detection == "content"
+    assert manifest.sources[0].include_languages is None
+    assert manifest.sources[0].exclude_languages is None
+    assert manifest.sources[0].language_detection is None
+    assert manifest.sources[1].include_languages == []
+    assert manifest.sources[1].exclude_languages == []
+    assert manifest.sources[1].language_detection == "filename"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "language_detection": "magic",
+            "sources": [{"subtitles": "subs"}],
+        },
+        {
+            "language_detection": [],
+            "sources": [{"subtitles": "subs"}],
+        },
+        {
+            "language_detection": "AUTO",
+            "sources": [{"subtitles": "subs"}],
+        },
+        {
+            "include_languages": [123],
+            "sources": [{"subtitles": "subs"}],
+        },
+        {
+            "include_languages": ["   "],
+            "sources": [{"subtitles": "subs"}],
+        },
+        {
+            "exclude_languages": [None],
+            "sources": [{"subtitles": "subs"}],
+        },
+        {
+            "language_filters": [],
+            "sources": [{"subtitles": "subs"}],
+        },
+        {
+            "sources": [{"subtitles": "subs", "language_detection": "bad"}],
+        },
+        {
+            "sources": [{"subtitles": "subs", "language_detection": []}],
+        },
+        {
+            "sources": [{"subtitles": "subs", "include_languages": [123]}],
+        },
+        {
+            "sources": [{"subtitles": "subs", "language_filters": []}],
+        },
+    ],
+)
+def test_manifest_language_fields_reject_invalid_payloads(payload):
+    with pytest.raises(ValidationError):
+        PreprocessManifest.model_validate(payload)
 
 
 @pytest.mark.parametrize(

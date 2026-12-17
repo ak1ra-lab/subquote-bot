@@ -679,3 +679,86 @@ def test_preprocess_manifest_and_styles_cli(tmp_path, capsys):
     main(["preprocess", "--manifest", str(manifest), "--prune"])
     assert "Wrote " in capsys.readouterr().out
     assert (tmp_path / "out" / "catalog.sqlite3").is_file()
+
+
+def test_preprocess_cli_language_options(tmp_path, capsys):
+    from contextlib import closing
+
+    from subquote_bot.store import (
+        CATALOG_DB_FILENAME,
+        connect_catalog_db,
+    )
+
+    subs = tmp_path / "subs"
+    subs.mkdir()
+    (subs / "Show.E01.chs.srt").write_text(
+        "1\n00:00:00,200 --> 00:00:00,700\n简体台词\n", encoding="utf-8"
+    )
+    (subs / "Show.E02.cht.srt").write_text(
+        "1\n00:00:00,200 --> 00:00:00,700\n繁體台詞\n", encoding="utf-8"
+    )
+
+    out = tmp_path / "out"
+    main(
+        [
+            "preprocess",
+            "--subtitles",
+            str(subs),
+            "--include-language",
+            "chs",
+            "--output",
+            str(out),
+        ]
+    )
+    assert "Wrote " in capsys.readouterr().out
+    with closing(connect_catalog_db(out / CATALOG_DB_FILENAME, read_only=True)) as conn:
+        texts = [row[0] for row in conn.execute("SELECT text FROM quotes").fetchall()]
+    assert texts == ["简体台词"]
+
+    unlabeled = tmp_path / "unlabeled"
+    unlabeled.mkdir()
+    (unlabeled / "chosen.srt").write_text(
+        "1\n00:00:00,200 --> 00:00:00,700\n"
+        "等雨停了我们就出发，窗外又下雨了，风把夏天吹回来了。\n",
+        encoding="utf-8",
+    )
+    (unlabeled / "skipped.srt").write_text(
+        "1\n00:00:00,200 --> 00:00:00,700\n"
+        "The quick brown fox jumps over the lazy dog.\n",
+        encoding="utf-8",
+    )
+    content_out = tmp_path / "content-out"
+    main(
+        [
+            "preprocess",
+            "--subtitles",
+            str(unlabeled),
+            "--include-language",
+            "zh-Hans",
+            "--language-detection",
+            "content",
+            "--output",
+            str(content_out),
+        ]
+    )
+    assert "Wrote " in capsys.readouterr().out
+    with closing(
+        connect_catalog_db(content_out / CATALOG_DB_FILENAME, read_only=True)
+    ) as conn:
+        content_texts = [
+            row[0] for row in conn.execute("SELECT text FROM quotes").fetchall()
+        ]
+    assert content_texts == ["等雨停了我们就出发，窗外又下雨了，风把夏天吹回来了。"]
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(
+            [
+                "preprocess",
+                "--manifest",
+                str(tmp_path / "manifest.toml"),
+                "--include-language",
+                "chs",
+            ]
+        )
+    assert exit_info.value.code == 2
+    assert "cannot be combined with --manifest" in capsys.readouterr().err
