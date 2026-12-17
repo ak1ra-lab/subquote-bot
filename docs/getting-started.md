@@ -32,8 +32,8 @@ uv run subquote-bot --config config.toml
 You can also pass `--token`. Catalog files contain only quote settings; tokens
 come from the environment, CLI, or a multi-bot service configuration. The bot
 answers inline queries and also replies to slash commands (`/start`, `/help`,
-`/stats`, `/works`, `/random`, `/id`) in private chats or groups where it is a
-member; it
+`/stats`, `/works`, `/random`, `/id`, `/version`) in private chats or groups
+where it is a member; it
 does not need to be added to a group just for inline mode. Press Ctrl+C to stop;
 restart after changing the catalog.
 

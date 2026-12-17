@@ -10,7 +10,7 @@ message, or an audio track.
   must match. Each page holds 10 results by default.
 - Extract Opus voice clips (`.ogg`, default) or MP3 audio clips (`.mp3`) from
   local media with FFmpeg, or use public media URLs.
-- Use slash commands (`/start`, `/help`, `/stats`, `/works`, `/random`, `/id`).
+- Use slash commands (`/start`, `/help`, `/stats`, `/works`, `/random`, `/id`, `/version`).
 - Inspect or export catalogs with `catalog sources` and `catalog export`.
 - Run multiple bots in one process with separate catalogs and credentials.
 

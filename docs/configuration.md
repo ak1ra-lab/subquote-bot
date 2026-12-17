@@ -120,6 +120,7 @@ search and send quotes; commands are convenience and inspection helpers:
   if an upload or send fails, the bot falls back to sending the quote text.
 - `/id` — show the current chat ID and your user ID. Send it in a private chat
   with the bot to obtain the chat ID for `upload_chat_id`.
+- `/version` — show the running subquote-bot version.
 
 Commands are read-only and need no extra configuration. Replies follow the
 user's Telegram language code: Chinese for `zh-*` languages, and English by

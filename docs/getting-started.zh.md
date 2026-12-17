@@ -25,7 +25,7 @@ export BOT_TOKEN='换成你的 token'
 uv run subquote-bot --config config.toml
 ```
 
-也可以传入 `--token`。语录目录文件只包含语录设置，token 通过环境变量、命令行或多机器人服务配置提供。机器人除响应 inline 查询外，也会在私聊或已加入的群组中响应斜杠命令（`/start`、`/help`、`/stats`、`/works`、`/random`、`/id`）；仅使用 inline 模式时无需把机器人拉进群。按 Ctrl+C 停止，修改语录后重启生效。
+也可以传入 `--token`。语录目录文件只包含语录设置，token 通过环境变量、命令行或多机器人服务配置提供。机器人除响应 inline 查询外，也会在私聊或已加入的群组中响应斜杠命令（`/start`、`/help`、`/stats`、`/works`、`/random`、`/id`、`/version`）；仅使用 inline 模式时无需把机器人拉进群。按 Ctrl+C 停止，修改语录后重启生效。
 
 机器人使用长轮询，不需要公网入口。同一 token 只运行一个实例；启动轮询会移除已有的 webhook。模块入口 `uv run python -m subquote_bot` 接受与 `subquote-bot` 相同的参数。
 

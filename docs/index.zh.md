@@ -5,7 +5,7 @@
 - 支持 UTF-8 纯文本、SRT、ASS 和 LRC 字幕/歌词（默认自动检测文件编码），以及 TOML、YAML 或 JSON 配置。
 - 搜索采用 Unicode 大小写折叠和 NFC 规范化。多个关键词须全部匹配，每页默认 10 条。
 - 可以使用 FFmpeg 从本地媒体中截取 Opus 语音条（`.ogg`，默认）或 MP3 音频（`.mp3`），或直接配置公开链接。
-- 支持斜杠命令（`/start`、`/help`、`/stats`、`/works`、`/random`、`/id`）。
+- 支持斜杠命令（`/start`、`/help`、`/stats`、`/works`、`/random`、`/id`、`/version`）。
 - 支持 `catalog sources` / `catalog export` 导出与检查工具。
 - 支持在单进程中同时运行多个机器人，语录目录与凭据分离。
 
