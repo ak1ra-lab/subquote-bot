@@ -45,6 +45,7 @@ from subquote_bot.store import (
 logger = logging.getLogger(__name__)
 
 _WORKS_PAGE_SIZE = 25
+PROJECT_URL = "https://github.com/ak1ra-lab/subquote-bot"
 
 _BOT_COMMANDS_ZH: tuple[tuple[str, str], ...] = (
     ("start", "开始使用与帮助"),
@@ -86,6 +87,11 @@ def _inline_title(quote: Quote, source: str | None) -> str:
     if len(suffix) >= 64:
         return _truncate(source)
     return f"{_truncate(quote.text, 64 - len(suffix))}{suffix}"
+
+
+def _repo_link(lang: str) -> str:
+    label = "源码：" if lang == "zh" else "Source: "
+    return f'{label}<a href="{PROJECT_URL}">{PROJECT_URL}</a>'
 
 
 def _bot_mention(context: ContextTypes.DEFAULT_TYPE, lang: str = "en") -> str:
@@ -249,7 +255,8 @@ class Catalog:
                 "• 直接发送：随机抽取一组语录\n"
                 "• 继续输入关键词：搜索并筛选语录\n\n"
                 f"例如：<code>{mention} 雨 出发</code>\n\n"
-                "发送 /help 查看全部命令。"
+                "发送 /help 查看全部命令。\n\n"
+                f"{_repo_link('zh')}"
             )
         else:
             text = (
@@ -258,7 +265,8 @@ class Catalog:
                 "• Send it directly to draw a random set of quotes\n"
                 "• Add keywords to search and filter quotes\n\n"
                 f"Example: <code>{mention} rain sea</code>\n\n"
-                "Send /help to see all commands."
+                "Send /help to see all commands.\n\n"
+                f"{_repo_link('en')}"
             )
         await _reply_html(update, text)
 
@@ -279,7 +287,8 @@ class Catalog:
                 "/works [页码] — 分页浏览作品列表\n"
                 "/random [关键词] — 随机发送一条语录（可筛选）\n"
                 "/id — 查看当前 chat ID 与你的 user ID\n"
-                "/version — 查看机器人版本"
+                "/version — 查看机器人版本\n\n"
+                f"{_repo_link('zh')}"
             )
         else:
             text = (
@@ -295,7 +304,8 @@ class Catalog:
                 "/works [page] — Browse works by page\n"
                 "/random [keywords] — Send a random quote (optional filters)\n"
                 "/id — Show the current chat ID and your user ID\n"
-                "/version — Show the bot version"
+                "/version — Show the bot version\n\n"
+                f"{_repo_link('en')}"
             )
         await _reply_html(update, text)
 
@@ -553,9 +563,15 @@ class Catalog:
     async def version(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         version = escape(__version__)
         if _reply_language(update) == "zh":
-            text = f"🤖 <b>subquote-bot</b>\n版本：<code>{version}</code>"
+            text = (
+                f"🤖 <b>subquote-bot</b>\n版本：<code>{version}</code>\n"
+                f"{_repo_link('zh')}"
+            )
         else:
-            text = f"🤖 <b>subquote-bot</b>\nVersion: <code>{version}</code>"
+            text = (
+                f"🤖 <b>subquote-bot</b>\nVersion: <code>{version}</code>\n"
+                f"{_repo_link('en')}"
+            )
         await _reply_html(update, text)
 
     @staticmethod

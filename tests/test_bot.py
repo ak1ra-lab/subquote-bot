@@ -353,11 +353,14 @@ def test_slash_commands_dispatch(tmp_path: Path, monkeypatch):
     assert len(messages) == 9
     assert "quote bot" in messages[0]["text"]
     assert "@test_bot" in messages[0]["text"]
+    assert "https://github.com/ak1ra-lab/subquote-bot" in messages[0]["text"]
     assert messages[0]["parse_mode"] == "HTML"
     assert "/stats" in messages[1]["text"]
     assert "/works [page]" in messages[1]["text"]
     assert "/random" in messages[1]["text"]
     assert "/version" in messages[1]["text"]
+    assert "https://github.com/ak1ra-lab/subquote-bot" in messages[1]["text"]
+    assert "https://github.com/ak1ra-lab/subquote-bot" in messages[8]["text"]
     stats_text = messages[2]["text"]
     assert "Total: 2 quotes · 0 audio" in stats_text
     assert "2 works" in stats_text
@@ -430,9 +433,11 @@ def test_command_localization_admin_and_works_pagination(tmp_path: Path):
 
         english_start = await invoke(catalog.start, user_id=7, language_code="en-US")
         assert "quote bot" in english_start[0][0]
+        assert "https://github.com/ak1ra-lab/subquote-bot" in english_start[0][0]
         english_help = await invoke(catalog.help, user_id=7, language_code="en")
         assert "<b>Help</b>" in english_help[0][0]
         assert "/works [page]" in english_help[0][0]
+        assert "https://github.com/ak1ra-lab/subquote-bot" in english_help[0][0]
         english_stats = await invoke(catalog.stats, user_id=7, language_code="en-GB")
         assert "Catalog statistics" in english_stats[0][0]
         assert "<b>Work 00</b>" in english_stats[0][0]
@@ -448,11 +453,13 @@ def test_command_localization_admin_and_works_pagination(tmp_path: Path):
         )
         assert "Version:" in english_version[0][0]
         assert __version__ in english_version[0][0]
+        assert "https://github.com/ak1ra-lab/subquote-bot" in english_version[0][0]
         chinese_version = await invoke(
             catalog.version, user_id=7, language_code="zh-CN"
         )
         assert "版本" in chinese_version[0][0]
         assert __version__ in chinese_version[0][0]
+        assert "https://github.com/ak1ra-lab/subquote-bot" in chinese_version[0][0]
 
         page1 = await invoke(catalog.works, args=("1",), language_code="zh-CN")
         page1_text = page1[0][0]
