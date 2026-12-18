@@ -22,7 +22,6 @@ from subquote_bot.config import (
     Quote,
     infer_audio_mode,
     is_catalog_db_path,
-    load_catalog_settings,
     search_key,
 )
 
@@ -682,7 +681,7 @@ def optimize_catalog_db(conn: sqlite3.Connection) -> None:
 
 
 def resolve_catalog_db(target: Path) -> tuple[Path, Path]:
-    """Resolve a catalog directory, config file, or sqlite DB to (db_path, base_dir)."""
+    """Resolve a catalog directory or SQLite database to (db_path, base_dir)."""
     resolved = target.resolve()
     if resolved.is_dir():
         db_path = resolved / CATALOG_DB_FILENAME
@@ -693,14 +692,7 @@ def resolve_catalog_db(target: Path) -> tuple[Path, Path]:
         raise ValueError(f"Catalog path not found: {resolved}")
     if is_catalog_db_path(resolved):
         return resolved, resolved.parent
-
-    settings = load_catalog_settings(resolved)
-    if settings.quotes_db is None:
-        raise ValueError(f"{resolved} does not configure quotes_db")
-    db_path = (resolved.parent / settings.quotes_db).resolve()
-    if not db_path.is_file():
-        raise ValueError(f"Catalog database not found: {db_path}")
-    return db_path, resolved.parent
+    raise ValueError(f"Expected a catalog directory or catalog SQLite file: {resolved}")
 
 
 def gc_catalog_clips(
@@ -935,11 +927,11 @@ def _resolve_db_audio(
 class MemoryQuoteStore:
     """In-memory quote store for small hand-written catalogs."""
 
-    def __init__(self, quotes: Sequence[Quote], *, id_prefix: str = "") -> None:
+    def __init__(self, quotes: Sequence[Quote]) -> None:
         self._entries: list[tuple[str, IndexedQuote]] = [
             (
                 search_key(quote.display_text),
-                IndexedQuote(id=f"{id_prefix}{index}", quote=quote),
+                IndexedQuote(id=str(index), quote=quote),
             )
             for index, quote in enumerate(quotes)
         ]
@@ -1026,13 +1018,11 @@ class SqliteQuoteStore:
         base_dir: Path,
         url_prefix: str | None = None,
         audio_mode: AudioMode | None = None,
-        id_prefix: str = "q:",
     ) -> None:
         self._db_path = db_path
         self._base_dir = base_dir
         self._url_prefix = url_prefix
         self._audio_mode = audio_mode
-        self._id_prefix = id_prefix
         self._lock = threading.Lock()
         self._conn = connect_catalog_db(db_path, read_only=True)
         self._cached_version: int | None = None
@@ -1065,7 +1055,7 @@ class SqliteQuoteStore:
             default_audio_mode=self._audio_mode,
         )
         return IndexedQuote(
-            id=f"{self._id_prefix}{row_id}",
+            id=str(row_id),
             quote=Quote(
                 text=str(text),
                 audio=audio,
@@ -1288,122 +1278,14 @@ class SqliteQuoteStore:
             self._conn.close()
 
 
-class CompositeQuoteStore:
-    """Combines an in-memory quote list with a SQLite catalog database."""
-
-    def __init__(self, memory: MemoryQuoteStore, sqlite: SqliteQuoteStore) -> None:
-        self._memory = memory
-        self._sqlite = sqlite
-
-    def count(self) -> int:
-        return self._memory.count() + self._sqlite.count()
-
-    def audio_count(self) -> int:
-        return self._memory.audio_count() + self._sqlite.audio_count()
-
-    def has_local_audio(self) -> bool:
-        return self._memory.has_local_audio() or self._sqlite.has_local_audio()
-
-    def work_stats(self) -> list[WorkStats]:
-        merged: dict[str | None, list[int]] = {}
-        for item in (*self._memory.work_stats(), *self._sqlite.work_stats()):
-            counts = merged.setdefault(item.work, [0, 0, 0])
-            counts[0] += item.source_count
-            counts[1] += item.quote_count
-            counts[2] += item.audio_count
-        return [
-            WorkStats(
-                work=work,
-                source_count=counts[0],
-                quote_count=counts[1],
-                audio_count=counts[2],
-            )
-            for work, counts in sorted(
-                merged.items(), key=lambda item: _work_sort_key(item[0])
-            )
-        ]
-
-    def random_match(self, query: str) -> IndexedQuote | None:
-        if not _search_terms(query):
-            sample = self.random_sample(1)
-            return sample[0] if sample else None
-        candidates = [
-            item
-            for item in (
-                self._memory.random_match(query),
-                self._sqlite.random_match(query),
-            )
-            if item is not None
-        ]
-        return random.choice(candidates) if candidates else None
-
-    def random_sample(self, limit: int) -> list[IndexedQuote]:
-        mem_count = self._memory.count()
-        db_count = self._sqlite.count()
-        total = mem_count + db_count
-        if limit <= 0 or total == 0:
-            return []
-
-        target = min(limit, total)
-        k_mem = 0
-        rem_mem = mem_count
-        rem_total = total
-        for _ in range(target):
-            if random.randrange(rem_total) < rem_mem:
-                k_mem += 1
-                rem_mem -= 1
-            rem_total -= 1
-        k_db = target - k_mem
-
-        items = self._memory.random_sample(k_mem) + self._sqlite.random_sample(k_db)
-        random.shuffle(items)
-        return items
-
-    def search(
-        self, query: str, offset: str, limit: int
-    ) -> tuple[list[IndexedQuote], str]:
-        if limit <= 0:
-            return [], ""
-        if not _search_terms(query):
-            return self.random_sample(limit), ""
-
-        if offset.startswith("d:"):
-            db_items, db_next = self._sqlite.search(query, offset[2:], limit)
-            return db_items, f"d:{db_next}" if db_next else ""
-
-        mem_offset = offset[2:] if offset.startswith("m:") else offset
-        mem_items, mem_next = self._memory.search(query, mem_offset, limit)
-        if mem_next:
-            return mem_items, f"m:{mem_next}"
-
-        remaining = limit - len(mem_items)
-        if remaining == 0:
-            probe, _ = self._sqlite.search(query, "", 1)
-            return mem_items, "d:0" if probe else ""
-
-        db_items, db_next = self._sqlite.search(query, "", remaining)
-        combined = mem_items + db_items
-        return combined, f"d:{db_next}" if db_next else ""
-
-    def close(self) -> None:
-        self._memory.close()
-        self._sqlite.close()
-
-
 def open_quote_store(config: CatalogConfig) -> QuoteStore:
     """Create the appropriate QuoteStore for a loaded CatalogConfig."""
-    if config.quotes_db is None:
+    if config.catalog_db is None:
         return MemoryQuoteStore(config.quotes)
-
-    base_dir = config.base_dir or config.quotes_db.parent
-    sqlite_store = SqliteQuoteStore(
-        config.quotes_db,
+    base_dir = config.base_dir or config.catalog_db.parent
+    return SqliteQuoteStore(
+        config.catalog_db,
         base_dir=base_dir,
         url_prefix=config.url_prefix,
         audio_mode=config.audio_mode,
-        id_prefix="q:",
     )
-    if not config.quotes:
-        return sqlite_store
-    memory_store = MemoryQuoteStore(config.quotes, id_prefix="m:")
-    return CompositeQuoteStore(memory_store, sqlite_store)

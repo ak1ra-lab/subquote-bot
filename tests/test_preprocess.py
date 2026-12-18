@@ -16,7 +16,12 @@ import pytest
 from subquote_bot import preprocess as preprocess_module
 from subquote_bot.bot import build_application
 from subquote_bot.cli import main
-from subquote_bot.config import BotConfig, Quote, load_catalog
+from subquote_bot.config import (
+    BotConfig,
+    CatalogConfig,
+    Quote,
+    load_bot_configs,
+)
 from subquote_bot.preprocess import (
     _params_hash,
     match_media,
@@ -24,7 +29,11 @@ from subquote_bot.preprocess import (
     preprocess_manifest,
     resolve_media_pairs,
 )
-from subquote_bot.store import CATALOG_DB_FILENAME, connect_catalog_db, open_quote_store
+from subquote_bot.store import (
+    CATALOG_DB_FILENAME,
+    connect_catalog_db,
+    open_quote_store,
+)
 
 DIALOGUE_SRT = """1
 00:00:00,200 --> 00:00:00,700
@@ -105,17 +114,40 @@ def audio(tmp_path: Path) -> Path:
     return make_tone_wav(tmp_path / "two tones.wav")
 
 
-def load_all_quotes(config_path: Path) -> list[Quote]:
-    catalog = load_catalog(config_path=config_path)
+def make_db_catalog(
+    config_path: Path,
+    *,
+    url_prefix: str | None = None,
+    upload_chat_id: int | str | None = None,
+    page_size: int = 10,
+    admin_ids: tuple[int, ...] = (),
+) -> CatalogConfig:
+    resolved = config_path.expanduser().resolve()
+    db_path = resolved / CATALOG_DB_FILENAME if resolved.is_dir() else resolved
+    return CatalogConfig(
+        quotes=(),
+        page_size=page_size,
+        upload_chat_id=upload_chat_id,
+        cache_path=db_path.parent / "subquote-bot.sqlite3",
+        catalog_db=db_path,
+        base_dir=db_path.parent,
+        url_prefix=url_prefix,
+        admin_ids=admin_ids,
+    )
+
+
+def load_all_quotes(
+    config_path: Path,
+    *,
+    query: str = ":",
+    **runtime: object,
+) -> list[Quote]:
+    catalog = make_db_catalog(config_path, **runtime)
     with closing(open_quote_store(catalog)) as store:
-        # Search for ":" matches every quote with a formatted timestamp, or fall back
-        # to fetching sequentially from the SQLite connection when needed.
-        if catalog.quotes_db is None:
-            return list(catalog.quotes)
         items: list[Quote] = []
         offset = ""
         while True:
-            page, offset = store.search(":", offset, 100)
+            page, offset = store.search(query, offset, 100)
             items.extend(item.quote for item in page)
             if not offset:
                 break
@@ -157,8 +189,6 @@ def test_preprocess_default_voice(
     audio: Path, dialogue_srt: Path, tmp_path: Path, monkeypatch
 ):
     output = tmp_path / "voice catalog"
-    monkeypatch.setenv("BOT_TOKEN", "secret")
-    monkeypatch.setenv("UPLOAD_CHAT_ID", "-1009999999999")
     monkeypatch.setattr(
         sys,
         "argv",
@@ -178,7 +208,7 @@ def test_preprocess_default_voice(
     assert path.is_file()
     assert not (output / "config.json").exists()
 
-    catalog = load_catalog(config_path=path)
+    catalog = make_db_catalog(path)
     with pytest.raises(ValueError, match="upload_chat_id"):
         build_application(BotConfig("test", "test-token", catalog))
 
@@ -308,19 +338,8 @@ def test_preprocess_video_second_track_and_public_urls(
     digest1 = assert_sharded_clip(quotes[1].audio, output, ".ogg")
     check_clip(quotes[1].audio, 0.8, 880)
 
-    # Hosting the clips later only requires adding a config with url_prefix
-    # (or setting url_prefix on the bot entry in bots.toml).
-    web_config = output / "config.json"
-    web_config.write_text(
-        json.dumps(
-            {
-                "quotes_db": CATALOG_DB_FILENAME,
-                "url_prefix": "https://example.org/series/",
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert load_all_quotes(web_config) == [
+    # Hosting the clips later only requires setting url_prefix in the service config.
+    assert load_all_quotes(path, url_prefix="https://example.org/series/") == [
         Quote(
             "Доброе утро!",
             f"https://example.org/series/clips/{digest0[:2]}/{digest0}.ogg",
@@ -593,15 +612,28 @@ def test_repeated_dialogue_and_runtime_upload_chat_id(audio: Path, tmp_path: Pat
         "1\n00:00:00,100 --> 00:00:00,400\nYes\n\n2\n00:00:01,100 --> 00:00:01,400\nYes"
     )
     config = preprocess(media=audio, subtitles=path, output=tmp_path / "output")
-    catalog = load_catalog(config_path=config)
+    catalog = make_db_catalog(config)
     quotes = load_all_quotes(config)
     assert catalog.upload_chat_id is None
     assert [q.text for q in quotes] == ["Yes", "Yes"]
     assert quotes[0].audio != quotes[1].audio
-    assert (
-        load_catalog(config_path=config, upload_chat_id="@newchat").upload_chat_id
-        == "@newchat"
+    service = tmp_path / "bots.json"
+    service.write_text(
+        json.dumps(
+            {
+                "bots": {
+                    "test": {
+                        "catalog": str(config),
+                        "token": "x",
+                        "upload_chat_id": "@newchat",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
     )
+    bot = load_bot_configs(config_path=service)[0]
+    assert bot.catalog.upload_chat_id == "@newchat"
 
 
 def test_preprocess_skips_invalid_time_ranges_and_filters_styles(

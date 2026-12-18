@@ -13,17 +13,30 @@ from telegram.request import HTTPXRequest
 
 from subquote_bot import __version__
 from subquote_bot.bot import Catalog, build_application, handle_error, run_bots
-from subquote_bot.config import BotConfig, load_catalog
+from subquote_bot.config import (
+    BotConfig,
+    CatalogConfig,
+    RuntimeSettings,
+    load_bot_configs,
+    load_catalog,
+)
+
+
+def _load_catalog(path: Path, **runtime: object) -> CatalogConfig:
+    return load_catalog(
+        config_path=path,
+        runtime=RuntimeSettings(**runtime),  # type: ignore[arg-type]
+    )
 
 
 @pytest.fixture
 def catalog(tmp_path: Path) -> Catalog:
     path = tmp_path / "config.toml"
     path.write_text(
-        'page_size = 2\nquotes = ["月亮 A", "A", "月 B a", "月 a", "月"]',
+        'quotes = ["月亮 A", "A", "月 B a", "月 a", "月"]',
         encoding="utf-8",
     )
-    return Catalog(load_catalog(config_path=path), {})
+    return Catalog(_load_catalog(path, page_size=2), {})
 
 
 def test_random_page(catalog: Catalog):
@@ -89,8 +102,6 @@ def test_source_display_configuration(tmp_path: Path):
     path.write_text(
         json.dumps(
             {
-                "show_source_in_message": True,
-                "show_source_in_inline": False,
                 "quotes": [
                     {
                         "text": "你好",
@@ -103,7 +114,14 @@ def test_source_display_configuration(tmp_path: Path):
         ),
         encoding="utf-8",
     )
-    catalog = Catalog(load_catalog(config_path=path), {})
+    catalog = Catalog(
+        _load_catalog(
+            path,
+            show_source_in_message=True,
+            show_source_in_inline=False,
+        ),
+        {},
+    )
     results, _ = catalog.search("S01E02")
     assert len(results) == 1
     result = results[0].to_dict()
@@ -120,8 +138,6 @@ def test_telegram_round_trip(tmp_path: Path, monkeypatch):
     clip.write_bytes(b"first")
     path.write_text(
         f"""
-        upload_chat_id = 42
-        url_prefix = "https://example.org/clips"
         quotes = [
             "雨 <text> & *",
             {{text = "雨声", audio = "a b.mp3"}},
@@ -131,7 +147,15 @@ def test_telegram_round_trip(tmp_path: Path, monkeypatch):
     """,
         encoding="utf-8",
     )
-    config = BotConfig("test", "123:test", load_catalog(config_path=path))
+    config = BotConfig(
+        "test",
+        "123:test",
+        _load_catalog(
+            path,
+            upload_chat_id=42,
+            url_prefix="https://example.org/clips",
+        ),
+    )
     uploads = []
     performers = []
     answers = []
@@ -221,7 +245,6 @@ def test_slash_commands_dispatch(tmp_path: Path, monkeypatch):
     path = tmp_path / "config.toml"
     path.write_text(
         """
-        page_size = 2
         quotes = [
             { text = "月亮 A", work = "Alpha", episode = "E01", timestamp = "00:00:01" },
             { text = "太阳 B", work = "Beta" },
@@ -229,7 +252,7 @@ def test_slash_commands_dispatch(tmp_path: Path, monkeypatch):
         """,
         encoding="utf-8",
     )
-    config = BotConfig("test", "123:test", load_catalog(config_path=path))
+    config = BotConfig("test", "123:test", _load_catalog(path, page_size=2))
     messages: list[dict] = []
     edited_messages: list[dict] = []
     registered_commands: list[dict] = []
@@ -386,7 +409,6 @@ def test_command_localization_admin_and_works_pagination(tmp_path: Path):
     path.write_text(
         json.dumps(
             {
-                "admin_ids": [7],
                 "quotes": [
                     {"text": f"Quote {index}", "work": f"Work {index:02d}"}
                     for index in range(30)
@@ -395,7 +417,7 @@ def test_command_localization_admin_and_works_pagination(tmp_path: Path):
         ),
         encoding="utf-8",
     )
-    catalog = Catalog(load_catalog(config_path=path), {})
+    catalog = Catalog(_load_catalog(path, admin_ids=(7,)), {})
 
     async def invoke(
         method,
@@ -544,8 +566,6 @@ def test_random_command_audio_and_source_metadata(tmp_path: Path, monkeypatch):
     path = tmp_path / "config.toml"
     path.write_text(
         f"""
-        upload_chat_id = 42
-        show_source_in_message = true
         quotes = [
             {{text = "本地语音", audio = "{clip}", work = "Weather", timestamp = "00:00:05"}},
             {{text = "远程音乐", audio = "https://cdn.example.org/song.mp3", work = "Weather"}},
@@ -553,7 +573,11 @@ def test_random_command_audio_and_source_metadata(tmp_path: Path, monkeypatch):
         """,
         encoding="utf-8",
     )
-    config = BotConfig("test", "123:test", load_catalog(config_path=path))
+    config = BotConfig(
+        "test",
+        "123:test",
+        _load_catalog(path, upload_chat_id=42, show_source_in_message=True),
+    )
     uploads: list[bytes] = []
     sent_voices: list[dict] = []
     sent_audios: list[dict] = []
@@ -664,8 +688,6 @@ def test_telegram_voice_round_trip(tmp_path: Path, monkeypatch):
     clip.write_bytes(b"voice-first")
     path.write_text(
         f"""
-        upload_chat_id = 42
-        url_prefix = "https://example.org/clips"
         audio_mode = "voice"
         quotes = [
             {{text = "雨声", audio = "a b.ogg"}},
@@ -674,7 +696,15 @@ def test_telegram_voice_round_trip(tmp_path: Path, monkeypatch):
     """,
         encoding="utf-8",
     )
-    config = BotConfig("test", "123:test", load_catalog(config_path=path))
+    config = BotConfig(
+        "test",
+        "123:test",
+        _load_catalog(
+            path,
+            upload_chat_id=42,
+            url_prefix="https://example.org/clips",
+        ),
+    )
     uploads = []
     answers = []
 
@@ -887,7 +917,6 @@ def test_lazy_upload_skips_startup_and_deduplicates_concurrent_queries(
     path = tmp_path / "config.toml"
     path.write_text(
         f"""
-        upload_chat_id = 42
         quotes = [
             {{text = "魔法 A", audio = "{clip_a}"}},
             {{text = "其他 B", audio = "{clip_b}"}},
@@ -895,7 +924,7 @@ def test_lazy_upload_skips_startup_and_deduplicates_concurrent_queries(
         """,
         encoding="utf-8",
     )
-    config = BotConfig("test", "123:test", load_catalog(config_path=path))
+    config = BotConfig("test", "123:test", _load_catalog(path, upload_chat_id=42))
     uploads: list[bytes] = []
     answers: list[dict] = []
     upload_started = asyncio.Event()
@@ -981,7 +1010,6 @@ def test_lazy_upload_flood_wait_degradation_policy_a(tmp_path: Path, monkeypatch
     path = tmp_path / "config.toml"
     path.write_text(
         f"""
-        upload_chat_id = 42
         quotes = [
             {{text = "共同 1", audio = "{clip_ok}"}},
             {{text = "共同 2", audio = "{clip_rl}"}},
@@ -989,7 +1017,7 @@ def test_lazy_upload_flood_wait_degradation_policy_a(tmp_path: Path, monkeypatch
         """,
         encoding="utf-8",
     )
-    config = BotConfig("test", "123:test", load_catalog(config_path=path))
+    config = BotConfig("test", "123:test", _load_catalog(path, upload_chat_id=42))
     answers: list[dict] = []
     short_retry_done = False
     slept: list[float] = []
@@ -1166,12 +1194,13 @@ def test_sqlite_catalog_lazy_upload_round_trip(tmp_path: Path, monkeypatch):
             ],
         )
 
-    config_path = tmp_path / "config.json"
-    config_path.write_text(
-        json.dumps({"quotes_db": CATALOG_DB_FILENAME, "upload_chat_id": 99}),
+    service_path = tmp_path / "bots.toml"
+    service_path.write_text(
+        '[bots.anime]\ncatalog = "catalog.sqlite3"\n'
+        'token = "123:test"\nupload_chat_id = 99\n',
         encoding="utf-8",
     )
-    config = BotConfig("anime", "123:test", load_catalog(config_path=config_path))
+    (config,) = load_bot_configs(config_path=service_path)
     uploads: list[bytes] = []
     answers: list[dict] = []
 

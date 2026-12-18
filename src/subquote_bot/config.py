@@ -3,7 +3,7 @@
 import json
 import os
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
@@ -21,7 +21,7 @@ from pydantic import (
     model_validator,
 )
 
-from subquote_bot.subtitles import read_cues
+from subquote_bot.subtitles import SUBTITLE_EXTENSIONS, read_cues
 
 NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 BotName = Annotated[
@@ -35,6 +35,7 @@ MAX_AUDIO_TEXT_LENGTH = 1024
 MAX_LOCAL_AUDIO_BYTES = 50 * 1024 * 1024
 CACHE_FILENAME = "subquote-bot.sqlite3"
 CATALOG_DB_EXTENSIONS = frozenset({".sqlite", ".sqlite3", ".db"})
+QUOTE_FILE_EXTENSIONS = frozenset({".txt"})
 AUDIO_MODE_EXTENSIONS: dict[AudioMode, str] = {"voice": ".ogg", "audio": ".mp3"}
 EXTENSION_AUDIO_MODES: dict[str, AudioMode] = {
     extension: mode for mode, extension in AUDIO_MODE_EXTENSIONS.items()
@@ -54,20 +55,13 @@ class Entry(BaseModel):
 class CatalogSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
-    quotes_db: NonEmpty | None = None
-    quotes_file: NonEmpty | None = None
-    subtitles: list[NonEmpty] = Field(default_factory=list)
+    quote_files: NonEmpty | list[NonEmpty] | None = None
+    subtitles: NonEmpty | list[NonEmpty] | None = None
     subtitle_encoding: NonEmpty | None = None
     include_styles: list[NonEmpty] = Field(default_factory=list)
     exclude_styles: list[NonEmpty] = Field(default_factory=list)
     audio_mode: AudioMode | None = None
     quotes: list[NonEmpty | Entry] = Field(default_factory=list)
-    url_prefix: HttpUrl | None = None
-    upload_chat_id: int | NonEmpty | None = None
-    admin_ids: list[int] = Field(default_factory=list)
-    page_size: int = Field(default=10, ge=1, le=50)
-    show_source_in_message: bool = False
-    show_source_in_inline: bool = True
 
 
 class BotSettings(BaseModel):
@@ -95,6 +89,12 @@ class BotSettings(BaseModel):
 class ServiceSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
+    upload_chat_id: int | NonEmpty | None = None
+    admin_ids: list[int] | None = None
+    url_prefix: HttpUrl | None = None
+    page_size: int | None = Field(default=None, ge=1, le=50)
+    show_source_in_message: bool | None = None
+    show_source_in_inline: bool | None = None
     bots: dict[BotName, BotSettings] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -102,6 +102,25 @@ class ServiceSettings(BaseModel):
         if any(name in {".", ".."} for name in self.bots):
             raise ValueError("Bot names cannot be '.' or '..'")
         return self
+
+
+@dataclass(frozen=True)
+class RuntimeSettings:
+    upload_chat_id: int | str | None = None
+    admin_ids: tuple[int, ...] = ()
+    url_prefix: str | None = None
+    page_size: int = 10
+    show_source_in_message: bool = False
+    show_source_in_inline: bool = True
+
+
+DEFAULT_RUNTIME = RuntimeSettings()
+
+
+@dataclass(frozen=True)
+class ExpandedPath:
+    path: Path
+    root: Path | None
 
 
 def _quote_attribution(
@@ -192,7 +211,7 @@ class CatalogConfig:
     cache_path: Path
     show_source_in_message: bool = False
     show_source_in_inline: bool = True
-    quotes_db: Path | None = None
+    catalog_db: Path | None = None
     base_dir: Path | None = None
     url_prefix: str | None = None
     audio_mode: AudioMode | None = None
@@ -235,25 +254,59 @@ def is_catalog_db_path(path: Path) -> bool:
 
 def load_catalog_settings(path: Path) -> CatalogSettings:
     if is_catalog_db_path(path):
-        return CatalogSettings(quotes_db=path.name)
+        raise ValueError(
+            f"Expected a catalog configuration file, not a SQLite catalog: {path}"
+        )
     return CatalogSettings.model_validate(read_document(path))
 
 
-def _apply_bot_overrides(
-    settings: CatalogSettings, bot: BotSettings
-) -> CatalogSettings:
-    updates: dict[str, object] = {}
-    if bot.admin_ids is not None:
-        updates["admin_ids"] = bot.admin_ids
-    if bot.url_prefix is not None:
-        updates["url_prefix"] = bot.url_prefix
-    if bot.page_size is not None:
-        updates["page_size"] = bot.page_size
-    if bot.show_source_in_message is not None:
-        updates["show_source_in_message"] = bot.show_source_in_message
-    if bot.show_source_in_inline is not None:
-        updates["show_source_in_inline"] = bot.show_source_in_inline
-    return settings.model_copy(update=updates) if updates else settings
+def expand_path_entries(
+    inputs: str | Path | Sequence[str | Path],
+    *,
+    base: Path | None = None,
+    extensions: Collection[str],
+    label: str,
+) -> list[ExpandedPath]:
+    """Expand files and recursively scanned directories, deduplicated in order."""
+    raw_items = [inputs] if isinstance(inputs, (str, Path)) else list(inputs)
+    if not raw_items:
+        raise ValueError(f"Provide at least one {label} file or directory")
+    allowed = {
+        extension.lower() if extension.startswith(".") else f".{extension.lower()}"
+        for extension in extensions
+    }
+    entries: list[ExpandedPath] = []
+    seen: set[Path] = set()
+    for raw_item in raw_items:
+        item = Path(raw_item).expanduser()
+        if base is not None and not item.is_absolute():
+            item = base / item
+        if not item.exists():
+            raise ValueError(f"{label.capitalize()} path not found: {item}")
+        if item.is_dir():
+            matches = sorted(
+                path
+                for path in item.rglob("*")
+                if path.is_file() and path.suffix.lower() in allowed
+            )
+            if not matches:
+                raise ValueError(f"No {label} files found in directory: {item}")
+            for match in matches:
+                resolved = match.resolve()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                entries.append(ExpandedPath(match, item))
+        elif item.is_file():
+            resolved = item.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                entries.append(ExpandedPath(item, None))
+        else:
+            raise ValueError(
+                f"{label.capitalize()} path is not a file or directory: {item}"
+            )
+    return entries
 
 
 def infer_audio_mode(audio: str | Path, configured: AudioMode | None) -> AudioMode:
@@ -298,6 +351,7 @@ def resolve_audio(
     settings: CatalogSettings,
     *,
     base: Path | None = None,
+    url_prefix: str | None = None,
 ) -> tuple[str | Path, AudioMode]:
     if source.startswith("//"):
         raise ValueError("Use an absolute http:// or https:// URL")
@@ -312,16 +366,13 @@ def resolve_audio(
         url = str(HttpUrl(source))
         return url, infer_audio_mode(url, settings.audio_mode)
 
-    prefix = settings.url_prefix
-    if prefix is None:
+    if url_prefix is None:
         return _resolve_local_audio(
             (base or Path.cwd()) / path, settings.audio_mode, hint_url_prefix=True
         )
-    if prefix.query or prefix.fragment:
-        raise ValueError("url_prefix cannot contain a query or fragment")
     if not parts.path or ".." in unquote(parts.path).replace("\\", "/").split("/"):
         raise ValueError("Expected a file path under url_prefix")
-    url = str(HttpUrl(f"{str(prefix).rstrip('/')}/{source}"))
+    url = str(HttpUrl(f"{url_prefix.rstrip('/')}/{source}"))
     return url, infer_audio_mode(url, settings.audio_mode)
 
 
@@ -330,6 +381,7 @@ def make_quote(
     settings: CatalogSettings,
     *,
     base: Path | None = None,
+    url_prefix: str | None = None,
 ) -> Quote:
     if isinstance(entry, str):
         return Quote(entry)
@@ -342,7 +394,9 @@ def make_quote(
             episode=entry.episode,
             timestamp=entry.timestamp,
         )
-    audio, resolved_mode = resolve_audio(entry.audio, settings, base=base)
+    audio, resolved_mode = resolve_audio(
+        entry.audio, settings, base=base, url_prefix=url_prefix
+    )
     filename = audio if isinstance(audio, Path) else Path(unquote(urlsplit(audio).path))
     title = entry.text or filename.stem
     if not title.strip():
@@ -357,10 +411,10 @@ def make_quote(
     )
 
 
-def _read_text_quotes(path: Path) -> list[Quote]:
-    quotes: list[Quote] = []
-    with path.open(encoding="utf-8-sig") as lines:
-        for number, line in enumerate(lines, 1):
+def read_quote_file_lines(path: Path) -> list[str]:
+    lines: list[str] = []
+    with path.open(encoding="utf-8-sig") as handle:
+        for number, line in enumerate(handle, 1):
             text = line.strip()
             if not text:
                 continue
@@ -368,8 +422,12 @@ def _read_text_quotes(path: Path) -> list[Quote]:
                 raise ValueError(
                     f"{path}:{number} quote exceeds {MAX_TEXT_LENGTH} characters"
                 )
-            quotes.append(Quote(text))
-    return quotes
+            lines.append(text)
+    return lines
+
+
+def _read_text_quotes(path: Path) -> list[Quote]:
+    return [Quote(text) for text in read_quote_file_lines(path)]
 
 
 def _read_subtitle_quotes(
@@ -396,32 +454,61 @@ def _read_subtitle_quotes(
     return quotes
 
 
+def _validate_url_prefix(prefix: HttpUrl | None) -> str | None:
+    if prefix is None:
+        return None
+    if prefix.query or prefix.fragment:
+        raise ValueError("url_prefix cannot contain a query or fragment")
+    return str(prefix)
+
+
 def _build_catalog(
     settings: CatalogSettings,
     *,
     base: Path,
     cache_path: Path,
-    upload_chat_id: int | str | None = None,
+    runtime: RuntimeSettings = DEFAULT_RUNTIME,
 ) -> CatalogConfig:
-    if settings.url_prefix is not None and (
-        settings.url_prefix.query or settings.url_prefix.fragment
-    ):
-        raise ValueError("url_prefix cannot contain a query or fragment")
-    quotes_file = base / settings.quotes_file if settings.quotes_file else None
-    quotes = _read_text_quotes(quotes_file) if quotes_file else []
-    subtitle_paths = [base / name for name in settings.subtitles]
-    quotes.extend(
-        _read_subtitle_quotes(
-            subtitle_paths,
-            settings.subtitle_encoding,
-            include_styles=settings.include_styles,
-            exclude_styles=settings.exclude_styles,
-        )
+    url_prefix = _validate_url_prefix(
+        HttpUrl(runtime.url_prefix) if runtime.url_prefix is not None else None
     )
+    quotes: list[Quote] = []
+    if settings.quote_files is not None:
+        quote_entries = (
+            expand_path_entries(
+                settings.quote_files,
+                base=base,
+                extensions=QUOTE_FILE_EXTENSIONS,
+                label="quote",
+            )
+            if settings.quote_files != []
+            else []
+        )
+        for entry in quote_entries:
+            quotes.extend(_read_text_quotes(entry.path))
+    if settings.subtitles is not None:
+        subtitle_entries = (
+            expand_path_entries(
+                settings.subtitles,
+                base=base,
+                extensions=SUBTITLE_EXTENSIONS,
+                label="subtitle",
+            )
+            if settings.subtitles != []
+            else []
+        )
+        quotes.extend(
+            _read_subtitle_quotes(
+                [entry.path for entry in subtitle_entries],
+                settings.subtitle_encoding,
+                include_styles=settings.include_styles,
+                exclude_styles=settings.exclude_styles,
+            )
+        )
 
     for index, entry in enumerate(settings.quotes):
         try:
-            quote = make_quote(entry, settings, base=base)
+            quote = make_quote(entry, settings, base=base, url_prefix=url_prefix)
         except ValueError as exc:
             raise ValueError(f"quotes[{index}]: {exc}") from exc
         limit = MAX_AUDIO_TEXT_LENGTH if quote.audio else MAX_TEXT_LENGTH
@@ -429,37 +516,50 @@ def _build_catalog(
             raise ValueError(f"quotes[{index}] quote exceeds {limit} characters")
         quotes.append(quote)
 
-    quotes_db: Path | None = None
-    db_quote_count = 0
-    if settings.quotes_db is not None:
-        from subquote_bot.store import inspect_catalog_db
-
-        quotes_db = (base / settings.quotes_db).resolve()
-        db_quote_count, _ = inspect_catalog_db(quotes_db)
-
-    if not quotes and db_quote_count == 0:
+    if not quotes:
         raise ValueError(
-            "No quotes found. Provide a nonempty catalog database, text file, "
-            "subtitle files or quotes list"
+            "No quotes found. Provide quote files, subtitle files or quotes"
         )
-    override = (
-        upload_chat_id.strip() if isinstance(upload_chat_id, str) else upload_chat_id
-    )
-    resolved_upload_chat_id = override or settings.upload_chat_id
     return CatalogConfig(
         quotes=tuple(dict.fromkeys(quotes)),
-        page_size=settings.page_size,
-        upload_chat_id=resolved_upload_chat_id,
+        page_size=runtime.page_size,
+        upload_chat_id=runtime.upload_chat_id,
         cache_path=cache_path,
-        show_source_in_message=settings.show_source_in_message,
-        show_source_in_inline=settings.show_source_in_inline,
-        quotes_db=quotes_db,
+        show_source_in_message=runtime.show_source_in_message,
+        show_source_in_inline=runtime.show_source_in_inline,
         base_dir=base.resolve(),
-        url_prefix=str(settings.url_prefix)
-        if settings.url_prefix is not None
-        else None,
+        url_prefix=url_prefix,
         audio_mode=settings.audio_mode,
-        admin_ids=tuple(dict.fromkeys(settings.admin_ids)),
+        admin_ids=runtime.admin_ids,
+    )
+
+
+def _build_db_catalog(
+    db_path: Path,
+    *,
+    cache_path: Path,
+    runtime: RuntimeSettings = DEFAULT_RUNTIME,
+) -> CatalogConfig:
+    from subquote_bot.store import inspect_catalog_db
+
+    resolved = db_path.resolve()
+    quote_count, _ = inspect_catalog_db(resolved)
+    if quote_count == 0:
+        raise ValueError("No quotes found in catalog database")
+    url_prefix = _validate_url_prefix(
+        HttpUrl(runtime.url_prefix) if runtime.url_prefix is not None else None
+    )
+    return CatalogConfig(
+        quotes=(),
+        page_size=runtime.page_size,
+        upload_chat_id=runtime.upload_chat_id,
+        cache_path=cache_path,
+        show_source_in_message=runtime.show_source_in_message,
+        show_source_in_inline=runtime.show_source_in_inline,
+        catalog_db=resolved,
+        base_dir=resolved.parent,
+        url_prefix=url_prefix,
+        admin_ids=runtime.admin_ids,
     )
 
 
@@ -470,14 +570,15 @@ def _cache_path(config_path: Path) -> Path:
 def load_catalog(
     *,
     config_path: Path,
-    upload_chat_id: int | str | None = None,
+    runtime: RuntimeSettings = DEFAULT_RUNTIME,
 ) -> CatalogConfig:
+    """Load a small content-only catalog configuration."""
     settings = load_catalog_settings(config_path)
     return _build_catalog(
         settings,
         base=config_path.parent,
         cache_path=_cache_path(config_path),
-        upload_chat_id=upload_chat_id,
+        runtime=runtime,
     )
 
 
@@ -498,81 +599,87 @@ def _resolve_token(name: str, bot: BotSettings, *, require: bool) -> str | None:
     return None
 
 
+def _resolve_runtime(service: ServiceSettings, bot: BotSettings) -> RuntimeSettings:
+    upload_chat_id = (
+        bot.upload_chat_id if bot.upload_chat_id is not None else service.upload_chat_id
+    )
+    if isinstance(upload_chat_id, str):
+        upload_chat_id = upload_chat_id.strip() or None
+    admin_ids = bot.admin_ids if bot.admin_ids is not None else service.admin_ids
+    url_prefix = bot.url_prefix if bot.url_prefix is not None else service.url_prefix
+    page_size = bot.page_size if bot.page_size is not None else service.page_size
+    show_in_message = (
+        bot.show_source_in_message
+        if bot.show_source_in_message is not None
+        else service.show_source_in_message
+    )
+    show_in_inline = (
+        bot.show_source_in_inline
+        if bot.show_source_in_inline is not None
+        else service.show_source_in_inline
+    )
+    return RuntimeSettings(
+        upload_chat_id=upload_chat_id,
+        admin_ids=tuple(dict.fromkeys(admin_ids or ())),
+        url_prefix=_validate_url_prefix(url_prefix),
+        page_size=10 if page_size is None else page_size,
+        show_source_in_message=False if show_in_message is None else show_in_message,
+        show_source_in_inline=True if show_in_inline is None else show_in_inline,
+    )
+
+
 def load_bot_configs(
     *,
     config_path: Path,
-    upload_chat_id: str | None = None,
-    token: str | None = None,
     require_tokens: bool = True,
 ) -> list[BotConfig]:
-    cache_path = _cache_path(config_path)
     if is_catalog_db_path(config_path):
-        settings = load_catalog_settings(config_path)
-    else:
-        document = read_document(config_path)
-        if isinstance(document, dict) and "bots" in document:
-            if isinstance(document["bots"], list):
-                raise ValueError(
-                    "bots must be a table keyed by bot name, e.g. [bots.name]"
-                )
-            if upload_chat_id is not None or token is not None:
-                raise ValueError(
-                    "Single-bot options cannot be used with a multi-bot config"
-                )
-            service = ServiceSettings.model_validate(document)
-            bots: list[BotConfig] = []
-            for name, bot in service.bots.items():
-                catalog_path = config_path.parent / bot.catalog
-                try:
-                    bot_catalog_settings = _apply_bot_overrides(
-                        load_catalog_settings(catalog_path), bot
-                    )
-                    catalog = _build_catalog(
-                        bot_catalog_settings,
-                        base=catalog_path.parent,
-                        cache_path=cache_path,
-                        upload_chat_id=bot.upload_chat_id,
-                    )
-                except ValueError as exc:
-                    raise ValueError(f"Bot {name}: {exc}") from exc
-                bots.append(
-                    BotConfig(
-                        name=name,
-                        token=_resolve_token(name, bot, require=require_tokens),
-                        catalog=catalog,
-                    )
-                )
-            seen_tokens: dict[str, str] = {}
-            for bot_config in bots:
-                resolved = bot_config.token
-                if resolved is None:
-                    continue
-                if resolved in seen_tokens:
-                    raise ValueError(
-                        f"Bots {seen_tokens[resolved]} and {bot_config.name} "
-                        "use the same token"
-                    )
-                seen_tokens[resolved] = bot_config.name
-            return bots
-        settings = CatalogSettings.model_validate(document)
-
-    base = config_path.parent
-    name = config_path.stem
-    raw_token = token if token is not None else os.getenv("BOT_TOKEN")
-    resolved_token = None
-    if raw_token is not None:
-        resolved_token = raw_token.strip() or None
-    if resolved_token is None and require_tokens:
         raise ValueError(
-            "Provide a bot token via --token, BOT_TOKEN or the bot configuration"
+            "Expected a service configuration with a [bots.<name>] table, "
+            f"not a SQLite catalog: {config_path}"
         )
-    resolved_upload_chat_id = (
-        upload_chat_id if upload_chat_id is not None else os.getenv("UPLOAD_CHAT_ID")
-    )
-    catalog = _build_catalog(
-        settings,
-        base=base,
-        cache_path=cache_path,
-        upload_chat_id=resolved_upload_chat_id,
-    )
-    return [BotConfig(name=name, token=resolved_token, catalog=catalog)]
+    document = read_document(config_path)
+    if not isinstance(document, dict) or "bots" not in document:
+        raise ValueError("Expected a service configuration with a [bots.<name>] table")
+    if isinstance(document["bots"], list):
+        raise ValueError("bots must be a table keyed by bot name, e.g. [bots.name]")
+    service = ServiceSettings.model_validate(document)
+    cache_path = _cache_path(config_path)
+    bots: list[BotConfig] = []
+    for name, bot in service.bots.items():
+        runtime = _resolve_runtime(service, bot)
+        catalog_path = config_path.parent / bot.catalog
+        try:
+            if is_catalog_db_path(catalog_path):
+                catalog = _build_db_catalog(
+                    catalog_path,
+                    cache_path=cache_path,
+                    runtime=runtime,
+                )
+            else:
+                catalog = _build_catalog(
+                    load_catalog_settings(catalog_path),
+                    base=catalog_path.parent,
+                    cache_path=cache_path,
+                    runtime=runtime,
+                )
+        except ValueError as exc:
+            raise ValueError(f"Bot {name}: {exc}") from exc
+        bots.append(
+            BotConfig(
+                name=name,
+                token=_resolve_token(name, bot, require=require_tokens),
+                catalog=catalog,
+            )
+        )
+    seen_tokens: dict[str, str] = {}
+    for bot_config in bots:
+        resolved = bot_config.token
+        if resolved is None:
+            continue
+        if resolved in seen_tokens:
+            raise ValueError(
+                f"Bots {seen_tokens[resolved]} and {bot_config.name} use the same token"
+            )
+        seen_tokens[resolved] = bot_config.name
+    return bots

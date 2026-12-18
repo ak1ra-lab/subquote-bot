@@ -1,4 +1,3 @@
-import sys
 from pathlib import Path
 
 import pytest
@@ -77,11 +76,13 @@ def test_multiple_subtitles_and_unicode_search(tmp_path: Path, monkeypatch, caps
         assert len(results) == 1
         assert results[0].to_dict()["input_message_content"]["message_text"] == expected
 
-    monkeypatch.setattr(
-        sys, "argv", ["subquote-bot", "--config", str(config_file), "--check"]
+    service_file = tmp_path / "bots.toml"
+    service_file.write_text(
+        '[bots.test]\ncatalog = "config.toml"\ntoken_env = "MISSING_TOKEN"\n',
+        encoding="utf-8",
     )
-    main()
-    assert "Quotes: 5, audio: 0" in capsys.readouterr().out
+    main(["--config", str(service_file), "--check"])
+    assert "test: Quotes: 5, audio: 0" in capsys.readouterr().out
 
 
 def test_lrc_offset_and_fractional_formats(tmp_path: Path):
@@ -224,13 +225,13 @@ def test_ass_style_filters(tmp_path: Path, monkeypatch, capsys):
         Quote("Side dialogue"),
     )
 
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["subquote-bot", "--config", str(config_file), "--check"],
+    service_file = tmp_path / "bots.toml"
+    service_file.write_text(
+        '[bots.test]\ncatalog = "config.toml"\ntoken_env = "MISSING_TOKEN"\n',
+        encoding="utf-8",
     )
-    main()
-    assert "Quotes: 2, audio: 0" in capsys.readouterr().out
+    main(["--config", str(service_file), "--check"])
+    assert "test: Quotes: 2, audio: 0" in capsys.readouterr().out
 
 
 def test_inspect_ass_styles_aggregates_across_files(tmp_path: Path):
@@ -257,3 +258,18 @@ def test_inspect_ass_styles_aggregates_across_files(tmp_path: Path):
         StyleSummary(style="Text - CN", cue_count=2, file_count=2, sample="Dialogue 1"),
         StyleSummary(style="Note", cue_count=1, file_count=1, sample="Footnote"),
     ]
+
+
+def test_runtime_subtitles_directory_recursive(tmp_path: Path):
+    subs = tmp_path / "subs"
+    (subs / "second").mkdir(parents=True)
+    (subs / "b.srt").write_text(
+        "1\n00:00:00,200 --> 00:00:00,700\nSecond file\n", encoding="utf-8"
+    )
+    (subs / "second" / "a.lrc").write_text("[00:00.20]First nested\n", encoding="utf-8")
+    config_file = tmp_path / "config.toml"
+    config_file.write_text('subtitles = "subs"\n', encoding="utf-8")
+    assert load_catalog(config_path=config_file).quotes == (
+        Quote("Second file"),
+        Quote("First nested"),
+    )

@@ -125,18 +125,7 @@ def create_parser() -> argparse.ArgumentParser:
         "--config",
         type=_user_path,
         required=True,
-        help="TOML, YAML, JSON configuration file or catalog.sqlite3",
-    )
-    run.add_argument(
-        "--upload-chat-id",
-        help=(
-            "Override upload_chat_id and UPLOAD_CHAT_ID for a single bot "
-            "(not allowed with a multi-bot configuration)"
-        ),
-    )
-    run.add_argument(
-        "--token",
-        help="Override BOT_TOKEN for a single bot",
+        help="TOML, YAML, or JSON service configuration with a bots table",
     )
     run.add_argument(
         "--check", action="store_true", help="Validate inputs offline without a token"
@@ -238,7 +227,7 @@ def create_parser() -> argparse.ArgumentParser:
         "--catalog",
         type=_user_path,
         required=True,
-        help="Catalog directory, config file, or catalog.sqlite3 path",
+        help="Catalog directory or catalog.sqlite3 path",
     )
 
     sources = catalog_commands.add_parser(
@@ -248,7 +237,7 @@ def create_parser() -> argparse.ArgumentParser:
         "--catalog",
         type=_user_path,
         required=True,
-        help="Catalog directory, config file, or catalog.sqlite3 path",
+        help="Catalog directory or catalog.sqlite3 path",
     )
     sources.add_argument("--work", help="Only list sources for this work title")
 
@@ -259,7 +248,7 @@ def create_parser() -> argparse.ArgumentParser:
         "--catalog",
         type=_user_path,
         required=True,
-        help="Catalog directory, config file, or catalog.sqlite3 path",
+        help="Catalog directory or catalog.sqlite3 path",
     )
     export_target = export.add_mutually_exclusive_group()
     export_target.add_argument("--work", help="Only export sources for this work")
@@ -284,7 +273,7 @@ def create_parser() -> argparse.ArgumentParser:
         "--catalog",
         type=_user_path,
         required=True,
-        help="Catalog directory, config file, or catalog.sqlite3 path",
+        help="Catalog directory or catalog.sqlite3 path",
     )
 
     remove = catalog_commands.add_parser(
@@ -294,7 +283,7 @@ def create_parser() -> argparse.ArgumentParser:
         "--catalog",
         type=_user_path,
         required=True,
-        help="Catalog directory, config file, or catalog.sqlite3 path",
+        help="Catalog directory or catalog.sqlite3 path",
     )
     remove_target = remove.add_mutually_exclusive_group(required=True)
     remove_target.add_argument("--work", help="Remove all sources with this work title")
@@ -309,7 +298,7 @@ def create_parser() -> argparse.ArgumentParser:
         "--catalog",
         type=_user_path,
         required=True,
-        help="Catalog directory, config file, or catalog.sqlite3 path",
+        help="Catalog directory or catalog.sqlite3 path",
     )
     gc.add_argument(
         "--dry-run",
@@ -329,8 +318,6 @@ def run(args: argparse.Namespace) -> None:
 
     configs = load_bot_configs(
         config_path=args.config,
-        upload_chat_id=args.upload_chat_id,
-        token=args.token,
         require_tokens=not args.check,
     )
     if args.check:
@@ -427,8 +414,8 @@ def run_preprocess(args: argparse.Namespace) -> None:
     print(f"Wrote {path}")
     if (path.parent / "clips").is_dir():
         print(
-            "Local clips require upload_chat_id: set it in the catalog or bots file, "
-            "or pass --upload-chat-id or UPLOAD_CHAT_ID when running the bot."
+            "Local clips require upload_chat_id: set it in the service "
+            "configuration or on the bot entry when running the bot."
         )
 
 

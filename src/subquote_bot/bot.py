@@ -696,14 +696,14 @@ async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> No
 def build_application(config: BotConfig) -> Application:
     if not config.token:
         raise ValueError(
-            "Provide a bot token via --token, BOT_TOKEN or the bot configuration"
+            "Provide a bot token via token or token_env in the bot configuration"
         )
     catalog_config = config.catalog
     with closing(open_quote_store(catalog_config)) as store:
         has_local_audio = store.has_local_audio()
     if not catalog_config.upload_chat_id and has_local_audio:
         raise ValueError(
-            "Local audio requires --upload-chat-id, UPLOAD_CHAT_ID or the upload_chat_id setting"
+            "Local audio requires upload_chat_id in the service or bot configuration"
         )
 
     active_store: QuoteStore | None = None

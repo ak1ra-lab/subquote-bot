@@ -43,8 +43,13 @@ def test_version_flag(capsys):
 def test_startup_error_hides_token(
     code, payload, expected, tmp_path, monkeypatch, capsys
 ):
-    path = tmp_path / "config.toml"
-    path.write_text('quotes = ["hello"]', encoding="utf-8")
+    catalog_path = tmp_path / "catalog.toml"
+    catalog_path.write_text('quotes = ["hello"]', encoding="utf-8")
+    path = tmp_path / "bots.toml"
+    path.write_text(
+        '[bots.test]\ncatalog = "catalog.toml"\ntoken_env = "BOT_TOKEN"\n',
+        encoding="utf-8",
+    )
     token = "123456:test-secret"
     monkeypatch.setenv("BOT_TOKEN", token)
     monkeypatch.setattr(sys, "argv", ["subquote-bot", "--config", str(path)])
@@ -70,6 +75,8 @@ def test_startup_error_hides_token(
         ["--include-style", "Default"],
         ["--exclude-style", "OP*"],
         ["--audio-mode", "voice"],
+        ["--token", "secret"],
+        ["--upload-chat-id", "-100123"],
     ],
 )
 def test_run_rejects_removed_options(tmp_path, options):
@@ -77,7 +84,7 @@ def test_run_rejects_removed_options(tmp_path, options):
 
     parser = create_parser()
     with pytest.raises(SystemExit):
-        parser.parse_args(["run", "--config", str(tmp_path / "config.toml"), *options])
+        parser.parse_args(["run", "--config", str(tmp_path / "bots.toml"), *options])
 
 
 @pytest.mark.parametrize(
@@ -113,44 +120,32 @@ def test_run_requires_config(capsys):
     assert "--config" in capsys.readouterr().err
 
 
-def test_upload_chat_id_env_precedence(tmp_path, monkeypatch):
-    from subquote_bot.cli import create_parser
+def test_upload_chat_id_from_service_config(tmp_path):
     from subquote_bot.config import load_bot_configs
 
-    config_file = tmp_path / "config.json"
-    config_file.write_text(
-        json.dumps({"upload_chat_id": "@from_config", "quotes": ["hi"]}),
+    (tmp_path / "catalog.json").write_text(
+        json.dumps({"quotes": ["hi"]}), encoding="utf-8"
+    )
+    service_file = tmp_path / "bots.json"
+    service_file.write_text(
+        json.dumps(
+            {
+                "upload_chat_id": "@from_service",
+                "bots": {
+                    "alpha": {"catalog": "catalog.json", "token": "a"},
+                    "beta": {
+                        "catalog": "catalog.json",
+                        "token": "b",
+                        "upload_chat_id": "@from_bot",
+                    },
+                },
+            }
+        ),
         encoding="utf-8",
     )
-
-    monkeypatch.setenv("UPLOAD_CHAT_ID", " -100999 ")
-    args = create_parser().parse_args(["run", "--config", str(config_file)])
-    assert args.upload_chat_id is None
-    (bot,) = load_bot_configs(
-        config_path=args.config,
-        upload_chat_id=args.upload_chat_id,
-        require_tokens=False,
-    )
-    assert bot.catalog.upload_chat_id == "-100999"
-
-    args_cli = create_parser().parse_args(
-        ["run", "--config", str(config_file), "--upload-chat-id", "@from_cli"]
-    )
-    (bot,) = load_bot_configs(
-        config_path=args_cli.config,
-        upload_chat_id=args_cli.upload_chat_id,
-        require_tokens=False,
-    )
-    assert bot.catalog.upload_chat_id == "@from_cli"
-
-    monkeypatch.setenv("UPLOAD_CHAT_ID", "   ")
-    args_blank = create_parser().parse_args(["run", "--config", str(config_file)])
-    (bot,) = load_bot_configs(
-        config_path=args_blank.config,
-        upload_chat_id=args_blank.upload_chat_id,
-        require_tokens=False,
-    )
-    assert bot.catalog.upload_chat_id == "@from_config"
+    alpha, beta = load_bot_configs(config_path=service_file)
+    assert alpha.catalog.upload_chat_id == "@from_service"
+    assert beta.catalog.upload_chat_id == "@from_bot"
 
 
 def test_catalog_stats_remove_and_gc_cli(tmp_path, capsys):
@@ -248,20 +243,15 @@ def test_catalog_stats_remove_and_gc_cli(tmp_path, capsys):
             ],
         )
 
-    config_file = catalog_dir / "config.json"
-    config_file.write_text(
-        json.dumps({"quotes_db": CATALOG_DB_FILENAME}), encoding="utf-8"
-    )
-
-    # stats accepts catalog directory, config file, or sqlite DB path
+    # stats accepts catalog directory or sqlite DB path
     main(["catalog", "stats", "--catalog", str(catalog_dir)])
     out = capsys.readouterr().out
     assert "Total: 2 sources, 2 quotes, 2 audio" in out
     assert "Alpha: 1 sources, 1 quotes, 1 audio" in out
     assert "Beta: 1 sources, 1 quotes, 1 audio" in out
 
-    # remove via config.json path
-    main(["catalog", "remove", "--catalog", str(config_file), "--work", "Beta"])
+    # remove via database path
+    main(["catalog", "remove", "--catalog", str(db_path), "--work", "Beta"])
     out = capsys.readouterr().out
     assert "Removed 1 sources and 1 quotes" in out
     assert "catalog gc" in out

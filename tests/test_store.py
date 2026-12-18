@@ -6,8 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from subquote_bot.cli import main
-from subquote_bot.config import Quote, format_quote_text, load_catalog, search_key
+from subquote_bot.config import (
+    format_quote_text,
+    load_bot_configs,
+    load_catalog,
+    search_key,
+)
 from subquote_bot.store import (
     CATALOG_DB_FILENAME,
     QuoteInput,
@@ -132,18 +136,32 @@ def _seed_sample_db(db_path: Path) -> None:
         )
 
 
+def _load_db_catalog(tmp_path: Path, db_path: Path, **runtime: object):
+    service_path = tmp_path / "bots.json"
+    service_path.write_text(
+        json.dumps(
+            {
+                "bots": {
+                    "test": {
+                        "catalog": str(db_path),
+                        "token": "test-token",
+                        **runtime,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return load_bot_configs(config_path=service_path)[0].catalog
+
+
 def test_sqlite_store_cjk_trigram_short_terms_and_fts_escaping(tmp_path: Path):
     db_path = tmp_path / CATALOG_DB_FILENAME
     _seed_sample_db(db_path)
 
-    config_path = tmp_path / "config.json"
-    config_path.write_text(
-        json.dumps({"quotes_db": CATALOG_DB_FILENAME, "page_size": 2}),
-        encoding="utf-8",
-    )
-    catalog = load_catalog(config_path=config_path)
+    catalog = _load_db_catalog(tmp_path, db_path, page_size=2)
     assert catalog.quotes == ()
-    assert catalog.quotes_db == db_path.resolve()
+    assert catalog.catalog_db == db_path.resolve()
 
     with closing(open_quote_store(catalog)) as store:
         assert store.count() == 5
@@ -213,9 +231,7 @@ def test_sqlite_store_live_updates_and_sparse_random_sampling(tmp_path: Path):
         for idx in range(2, 22):
             remove_sources(conn, subtitle_name=f"show_ep{idx:02d}.ass")
 
-    config_path = tmp_path / "config.json"
-    config_path.write_text(json.dumps({"quotes_db": CATALOG_DB_FILENAME}))
-    catalog = load_catalog(config_path=config_path)
+    catalog = _load_db_catalog(tmp_path, db_path)
 
     with closing(open_quote_store(catalog)) as store:
         assert store.count() == 5
@@ -266,54 +282,35 @@ def test_sqlite_store_live_updates_and_sparse_random_sampling(tmp_path: Path):
         assert len(found) == 1
 
 
-def test_sqlite_store_url_prefix_and_composite_store(tmp_path: Path, capsys):
+def test_sqlite_store_url_prefix(tmp_path: Path):
     db_path = tmp_path / CATALOG_DB_FILENAME
     _seed_sample_db(db_path)
 
-    config_path = tmp_path / "config.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "quotes_db": CATALOG_DB_FILENAME,
-                "url_prefix": "https://cdn.example.org/anime/",
-                "quotes": ["手写魔法台词"],
-            }
-        ),
-        encoding="utf-8",
+    catalog = _load_db_catalog(
+        tmp_path,
+        db_path,
+        url_prefix="https://cdn.example.org/anime/",
     )
-    catalog = load_catalog(config_path=config_path)
-    assert catalog.quotes == (Quote("手写魔法台词"),)
+    assert catalog.quotes == ()
 
     with closing(open_quote_store(catalog)) as store:
-        assert store.count() == 6
+        assert store.count() == 5
         assert store.audio_count() == 2
         assert store.has_local_audio() is False
 
-        # Paginate across memory store -> sqlite store seamlessly
-        page1, offset1 = store.search("魔法", "", 2)
-        assert [i.quote.text for i in page1] == ["手写魔法台词", "收集魔法很有趣"]
-        assert page1[1].quote.audio == "https://cdn.example.org/anime/clips/aa/aaa.ogg"
-        assert page1[1].quote.audio_digest is None
-        assert offset1.startswith("d:")
+        page1, offset1 = store.search("魔法", "", 1)
+        assert [i.quote.text for i in page1] == ["收集魔法很有趣"]
+        assert page1[0].quote.audio == "https://cdn.example.org/anime/clips/aa/aaa.ogg"
+        assert page1[0].quote.audio_digest is None
+        assert offset1 != ""
 
-        page2, offset2 = store.search("魔法", offset1, 2)
+        page2, offset2 = store.search("魔法", offset1, 1)
         assert [i.quote.text for i in page2] == ["魔法般的吉他独奏"]
         assert offset2 == ""
-
-        # Exact-boundary pagination (memory fills page 1 completely, DB has more)
-        b1, b_off = store.search("魔法", "", 1)
-        assert [i.quote.text for i in b1] == ["手写魔法台词"]
-        assert b_off == "d:0"
-        b2, b_off2 = store.search("魔法", b_off, 1)
-        assert [i.quote.text for i in b2] == ["收集魔法很有趣"]
-        assert b_off2.startswith("d:")
 
         sample = store.random_sample(4)
         assert len(sample) == 4
         assert len({item.id for item in sample}) == 4
-
-    main(["--config", str(config_path), "--check"])
-    assert "Quotes: 6, audio: 2" in capsys.readouterr().out
 
 
 def test_catalog_db_validation_and_management_helpers(tmp_path: Path):
@@ -416,31 +413,18 @@ def test_catalog_db_validation_and_management_helpers(tmp_path: Path):
 def test_store_work_stats_and_random_match_for_all_backends(tmp_path: Path):
     db_path = tmp_path / CATALOG_DB_FILENAME
     _seed_sample_db(db_path)
-    config_path = tmp_path / "config.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "quotes_db": CATALOG_DB_FILENAME,
-                "quotes": [{"text": "手写魔法台词", "work": "Bocchi"}],
-            }
-        ),
-        encoding="utf-8",
-    )
-    catalog = load_catalog(config_path=config_path)
+    catalog = _load_db_catalog(tmp_path, db_path)
     with closing(open_quote_store(catalog)) as store:
         stats = store.work_stats()
         assert [
             (s.work, s.source_count, s.quote_count, s.audio_count) for s in stats
         ] == [
-            ("Bocchi", 1, 3, 0),
+            ("Bocchi", 1, 2, 0),
             ("葬送的芙莉莲", 1, 3, 2),
         ]
         matched = store.random_match("辛美尔")
         assert matched is not None
         assert matched.quote.text == "如果是勇者辛美尔的话，他一定会这么做的"
-        matched_memory = store.random_match("手写魔法")
-        assert matched_memory is not None
-        assert matched_memory.quote.text == "手写魔法台词"
         assert store.random_match("不存在的关键词") is None
         assert store.random_match("  ") is not None
 
