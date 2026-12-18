@@ -128,11 +128,13 @@
     # NOTE: ansible.posix.synchronize invokes local rsync over SSH and bypasses
     # Ansible's become password prompt. Non-root SSH users therefore require
     # passwordless sudo (NOPASSWD) on the target host, and rsync must exist on
-    # both the control node and target host. Only each bot's configured
-    # catalog_file (default catalog.sqlite3) is synced; all other *.sqlite3*
-    # files (upload caches and WAL/SHM/journal sidecars) and clips/.tmp/ are
-    # excluded so delete=true only prunes old clips without disturbing a running
-    # WAL catalog or breaking idempotence. The active upload cache lives beside
+    # both the control node and target host. Among SQLite files only each bot's
+    # configured catalog_file (default catalog.sqlite3) is synced; all other
+    # *.sqlite3* files (upload caches and WAL/SHM/journal sidecars) and
+    # clips/.tmp/ are excluded so delete=true only prunes old clips without
+    # disturbing a running WAL catalog or breaking idempotence. Non-SQLite
+    # catalog content files (catalog.toml and referenced quote_files/subtitles)
+    # and clips/ are synced normally. The active upload cache lives beside
     # bots.yaml in the state root.
     - name: "Synchronize bot catalogs and clips to remote host"
       tags:

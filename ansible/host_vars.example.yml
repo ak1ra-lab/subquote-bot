@@ -14,14 +14,17 @@ pyproject_install_source: "local"
 
 # Bots deployed under one subquote-bot.service process, keyed by bot name.
 # Each src is a local directory (relative to the repository root, or absolute)
-# containing catalog.sqlite3 (or another catalog_file) and optional clips/.
-# Tokens are rendered into the remote 0600 bots.yaml.
+# containing catalog.sqlite3 (or another catalog_file such as catalog.toml plus
+# any quote_files/subtitles it references) and optional clips/. Runtime fields
+# on each bot entry override service defaults. Tokens are rendered into the
+# remote 0600 bots.yaml.
 subquote_bot_bots:
   mybot:
     src: "{{ playbook_dir }}/bots/mybot"
     token: "{{ vault_mybot_token }}"
     # catalog_file: "catalog.sqlite3"
     # upload_chat_id: "-1001234567890"
+    # admin_ids: [123456789]
     # url_prefix: "https://media.example.org/mybot/"
     # page_size: 10
     # show_source_in_message: false
