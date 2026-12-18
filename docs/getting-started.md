@@ -3,39 +3,47 @@
 ## Requirements
 
 Use Python 3.11 or later and [uv](https://docs.astral.sh/uv/). FFmpeg is only
-needed for `preprocess`; see [Preprocessing](preprocessing.md).
+needed for `preprocess` clip extraction; see [Preprocessing](preprocessing.md).
 
 ## Create a bot
 
 1. Open [@BotFather](https://t.me/BotFather), send `/newbot`, and follow the
    prompts to get a bot token.
-2. Send [`/setinline`](https://core.telegram.org/bots/inline), select the bot,
-   and set a placeholder such as "Type keywords or leave empty for a random quote".
+2. Send [`/setinline`](https://t.me/BotFather), select the bot, and set a
+   placeholder such as "Type keywords or leave empty for a random quote".
 
 ## Run from a checkout
 
-Set `BOT_TOKEN` to avoid leaving the token in shell history or process
-arguments:
+A service configuration describes one or more bots. Each bot references a
+catalog content file or a preprocessed `catalog.sqlite3`, and provides a token
+via `token_env` (recommended) or `token`. Keep credentials in the service
+configuration or its environment, not in catalog content files:
 
 ```bash
 uv sync --locked
-cat > config.toml <<'EOF'
+cat > catalog.toml <<'EOF'
 quotes = [
     "窗外又下雨了。",
     "再等一站，就到海边了。",
 ]
 EOF
+cat > bots.toml <<'EOF'
+[bots.main]
+catalog = "catalog.toml"
+token_env = "BOT_TOKEN"
+EOF
 export BOT_TOKEN='replace-me'
-uv run subquote-bot --config config.toml
+uv run subquote-bot --config bots.toml
 ```
 
-You can also pass `--token`. Catalog files contain only quote settings; tokens
-come from the environment, CLI, or a multi-bot service configuration. The bot
-answers inline queries and also replies to slash commands (`/start`, `/help`,
-`/stats`, `/works`, `/random`, `/id`, `/version`) in private chats or groups
-where it is a member; it
-does not need to be added to a group just for inline mode. Press Ctrl+C to stop;
-restart after changing the catalog.
+A single bot is simply a service configuration with one `[bots.<name>]` entry.
+Optional runtime defaults such as `upload_chat_id`, `page_size`, `url_prefix`,
+and `show_source_*` can be set at the service top level or overridden per bot.
+The bot answers inline queries and also replies to slash commands (`/start`,
+`/help`, `/stats`, `/works`, `/random`, `/id`, `/version`) in private chats or
+groups where it is a member; `/start`, `/help`, and `/version` include the
+repository link. It does not need to be added to a group just for inline mode.
+Press Ctrl+C to stop; restart after changing configuration.
 
 The bot uses long polling and needs no public endpoint. Run one instance per
 token. Starting polling removes any existing webhook. The module entry point
@@ -43,43 +51,56 @@ token. Starting polling removes any existing webhook. The module entry point
 
 ## Check inputs offline
 
-`--check` validates the catalog, quotes, subtitles, and local clip paths and
-sizes without contacting Telegram or uploading files. It needs no token or
-upload chat ID and does not validate tokens, remote URLs, or audio codecs.
-A catalog can reference a plain text quote file via `quotes_file` or subtitle
-files via `subtitles`.
+`--check` validates the service configuration, every referenced catalog,
+quotes, subtitles, and local clip paths and sizes without contacting Telegram
+or uploading files. It needs no token or upload chat ID and does not validate
+tokens, remote URLs, or audio codecs. A catalog content file can reference
+plain text quote files or directories via `quote_files`, subtitle files or
+directories via `subtitles`, and inline `quotes`.
 
 ```bash
-uv run subquote-bot --config config.toml --check
+uv run subquote-bot --config bots.toml --check
 ```
 
 ## Choose a catalog
 
-`run` always loads a single `--config` file. It accepts TOML, YAML, or JSON
-catalogs that can combine `quotes_file` (a UTF-8 text file with one quote per
-line), `subtitles` (SRT, ASS, or LRC files), and inline `quotes`; it can also
-point to a multi-bot service configuration with a `bots` table keyed by bot
-name.
-For a single bot, `--token` and `--upload-chat-id` optionally override runtime
-credentials and the local upload chat; they cannot be used with a multi-bot
-configuration.
+`run --config CONFIG` always loads a service configuration with a `bots` table
+(TOML, YAML, or JSON). Single-bot and multi-bot setups use the same format.
+Each bot's `catalog` points to either:
 
-`preprocess` extracts clips from subtitles and local media and writes a ready
-`catalog.sqlite3` bundle; see [Preprocessing](preprocessing.md).
+- a catalog content file that combines `quote_files` (plain text files or
+  directories scanned recursively for `.txt`), `subtitles` (SRT, ASS, or LRC
+  files or directories), and inline `quotes`; or
+- a `catalog.sqlite3` prepared by `preprocess` for large catalogs, audio clips,
+  or incremental updates.
 
-See [Configuration](configuration.md) for all settings, search behavior,
-subtitle handling, and voice/audio sources.
+Runtime settings (`upload_chat_id`, `admin_ids`, `url_prefix`, `page_size`,
+`show_source_in_message`, `show_source_in_inline`) belong in the service
+configuration, not in catalog content files. Tokens come only from each bot's
+`token` or `token_env`; there is no implicit `BOT_TOKEN` fallback or CLI token
+option. See [Configuration](configuration.md) for all settings and behavior.
+
+`preprocess` extracts clips from subtitles and local media, or ingests plain
+text files from a manifest, and writes a ready `catalog.sqlite3` bundle; see
+[Preprocessing](preprocessing.md).
 
 ## Docker Compose
 
-Create `config/config.toml` with at least one quote, set `BOT_TOKEN` (and
-`UPLOAD_CHAT_ID` when using local clips), and run:
+Create a catalog content file and a service configuration in `config/`, set
+`BOT_TOKEN`, and run:
 
 ```bash
 mkdir -p config
-cat > config/config.toml <<'EOF'
+cat > config/catalog.toml <<'EOF'
 quotes = ["窗外又下雨了。"]
 EOF
+cat > config/config.toml <<'EOF'
+[bots.main]
+catalog = "catalog.toml"
+token_env = "BOT_TOKEN"
+# upload_chat_id = -1001234567890
+EOF
+export BOT_TOKEN='replace-me'
 docker compose up --build
 ```
 
@@ -90,7 +111,17 @@ preprocessing inside the container:
 
 ```bash
 docker compose run --rm app preprocess --subtitles /config/episode.ass --media /config/episode.mkv --output /config/episode
-docker compose run --rm app --config /config/episode/catalog.sqlite3 --check
+```
+
+Reference the generated database from a service configuration and validate it:
+
+```bash
+cat > config/episode-bot.toml <<'EOF'
+[bots.episode]
+catalog = "episode/catalog.sqlite3"
+token_env = "BOT_TOKEN"
+EOF
+docker compose run --rm app --config /config/episode-bot.toml --check
 ```
 
 Next: [Configuration](configuration.md) or [Preprocessing](preprocessing.md).

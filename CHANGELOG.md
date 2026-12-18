@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Repository links in `/start`, `/help`, and `/version` replies.
+- Plain text `quote_files` support in `preprocess --manifest` `[[sources]]`,
+  recursively scanning `.txt` files into text-only SQLite sources, and the same
+  `quote_files` and `subtitles` string/list/directory expansion rules in
+  catalog content files.
+- Optional service-level runtime defaults (`upload_chat_id`, `admin_ids`,
+  `url_prefix`, `page_size`, `show_source_in_message`, `show_source_in_inline`)
+  that individual bot entries can override.
+
+### Changed
+
+- **Breaking:** `run --config` now always requires a service configuration with
+  a `[bots.<name>]` table, including for a single bot. Catalog content files
+  contain only quote sources and parsing settings; runtime settings live in the
+  service configuration.
+- **Breaking:** bot tokens come only from each entry's `token` or `token_env`.
+  `run --token`, implicit `BOT_TOKEN`/`UPLOAD_CHAT_ID` environment fallbacks,
+  and the `--upload-chat-id` CLI option were removed.
+- **Breaking:** catalog `quotes_file` was renamed to `quote_files` and accepts
+  a path or list of files/directories; `subtitles` also accepts paths or
+  recursively scanned directories.
+- Catalog management commands accept only a catalog directory or
+  `catalog.sqlite3` path, not wrapper configuration files.
+- Docker Compose no longer passes `UPLOAD_CHAT_ID` automatically; set
+  `upload_chat_id` in the service configuration when using local clips.
+
+### Removed
+
+- **Breaking:** the catalog `quotes_db` wrapper field and mixed in-memory +
+  SQLite `CompositeQuoteStore`; point a bot's `catalog` directly at
+  `catalog.sqlite3` instead.
+
 ## [0.5.0] - 2026-12-17
 
 ### Added

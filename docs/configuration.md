@@ -1,58 +1,151 @@
 # Configuration
 
-## Catalog files
+## Service configuration
 
-Catalogs can be TOML (`.toml`), YAML (`.yaml` or `.yml`), or JSON (`.json`).
-They contain quotes, subtitle, audio, and search settings, but no bot tokens.
-Unknown keys are rejected.
+`run --config CONFIG` always loads a service configuration file in TOML, YAML,
+or JSON format. It contains top-level optional runtime defaults and a `bots`
+table keyed by bot name. A single bot is simply a service configuration with one
+entry. Catalog content lives in a separate catalog file or SQLite catalog
+database.
 
 ```toml
-page_size = 10
+# Optional runtime defaults shared by bots (individual entries can override)
+# upload_chat_id = -1001234567890
+# url_prefix = "https://media.example.org/clips/"
+# page_size = 10
+# admin_ids = [123456789]
+# show_source_in_message = false
+# show_source_in_inline = true
+
+[bots.rain]
+catalog = "rain/catalog.toml"   # or "rain/catalog.sqlite3"
+token_env = "RAIN_BOT_TOKEN"    # or token = "replace-me"
+```
+
+Each `bots.<name>` entry has:
+
+- `catalog`: path to a catalog content configuration file or directly to a
+  `catalog.sqlite3` database, relative to the service configuration file.
+  Paths inside a catalog configuration file still resolve relative to that
+  catalog file.
+- Exactly one of `token_env` (environment variable name) or `token` (literal
+  value). Keep credentials out of catalog files; `token_env` is recommended.
+- Optional runtime overrides: `upload_chat_id`, `admin_ids`, `url_prefix`,
+  `page_size` (1–50), `show_source_in_message`, and `show_source_in_inline`.
+  These take precedence over the same top-level defaults. Built-in defaults are
+  `page_size = 10`, `admin_ids = []`, `show_source_in_message = false`,
+  `show_source_in_inline = true`, and no `upload_chat_id` or `url_prefix`.
+
+Bot names must match `^[A-Za-z0-9._-]+$` and cannot be `.` or `..`. Unknown
+keys are rejected. Bots in one service share an event loop and process but keep
+their own catalog and Telegram client. Run and validate all bots with:
+
+```bash
+uv run subquote-bot --config bots.toml --check
+uv run subquote-bot --config bots.toml
+```
+
+`--check` validates every catalog offline without requiring `token_env`
+variables to be set. It does not contact Telegram or validate tokens, remote
+URLs, or audio codecs. The `run` subcommand is optional when options come
+first, so `subquote-bot --config bots.toml` and
+`subquote-bot run --config bots.toml` are equivalent.
+
+All bots share one upload cache, `subquote-bot.sqlite3`, beside the service
+configuration file. Cache rows are keyed by Telegram bot ID, so each bot only
+uses its own `file_id`s. For a service configuration to work, its directory
+must be writable.
+
+## Catalog content files
+
+Catalog files use TOML (`.toml`), YAML (`.yaml` or `.yml`), or JSON (`.json`).
+They contain only quote sources and content parsing settings. Tokens, runtime
+settings, and `quotes_db` are not accepted; unknown keys are rejected.
+
+```toml
+quote_files = ["quotes/rain.txt"]   # string or list, files or directories
+subtitles = ["subs/episode01.ass"]  # string or list, files or directories
 quotes = [
     "等雨停了，我们就出发。",
-    "你听，风把夏天吹回来了。",
-    "窗外又下雨了。",
+    { text = "你听，风把夏天吹回来了。", work = "天气之子" },
 ]
+# subtitle_encoding = "gb18030"
+# include_styles = ["Default"]
+# exclude_styles = ["OP*", "ED*", "Screen*"]
+# audio_mode = "voice"
 ```
 
-Save it as `config.toml`, then check or start a single bot:
+Catalog quote sources load in this order:
 
-```bash
-uv run subquote-bot --config config.toml --check
-export BOT_TOKEN='replace-me'
-uv run subquote-bot --config config.toml
-```
-
-A file with a top-level `bots` table is a multi-bot service configuration
-instead; see [Multiple bots in one process](#multiple-bots-in-one-process).
-Otherwise `--config` loads the file as a catalog.
-
-Catalogs load sources in this order:
-
-1. `quotes_file`
+1. `quote_files`
 2. `subtitles`
 3. `quotes`
-4. `quotes_db` (SQLite catalog database produced by `preprocess`, queried on
-   demand via FTS5 without loading all quotes into memory)
 
-`quotes_db`, `quotes_file`, `subtitles`, and relative local audio paths resolve
-relative to the catalog file's directory. Every quote is stripped of leading and
-trailing whitespace. Blank lines in a text file are skipped, and completely
-identical in-memory entries are kept once.
+Every quote is stripped of leading and trailing whitespace. Text file blank
+lines are skipped, and completely identical in-memory entries are kept once.
 
-### SQLite catalog database
+### Text files
+
+`quote_files` accepts one path or a list of paths. Each path may be a file or a
+directory; directories are scanned recursively for `.txt` files in sorted
+order. Explicit paths keep their input order and duplicate resolved paths are
+read once. Files use UTF-8 with optional BOM, one quote per line, at most 4096
+characters per quote. Relative paths resolve against the catalog file's
+directory. The same field and expansion rules are used by `preprocess`
+manifests, so plain text can be served directly from a small catalog or
+ingested into a large SQLite catalog.
+
+### Subtitles and lyrics
+
+`subtitles` accepts one path or a list of paths. Each path may be an SRT, ASS,
+or LRC file or a directory scanned recursively for those extensions. Explicit
+paths keep their input order; directory matches are sorted, and duplicate
+resolved paths are read once. Each subtitle cue or lyric line becomes one quote
+in file order; timestamps are ignored when sending text-only quotes. Multiline
+cues are joined with spaces, formatting tags are removed, and empty cues, ASS
+comments, and drawings are skipped. LRC lines with the same timestamp, such as
+bilingual lyrics, are merged.
+
+Subtitle encoding is detected automatically (UTF-8, UTF-16, GB18030, Big5,
+Shift_JIS, and others). Override it with `subtitle_encoding` in the catalog.
+Reading subtitles does not require FFmpeg.
+
+ASS style filters use case-insensitive glob patterns: `exclude_styles = ["OP*",
+"ED*", "Screen*"]` drops opening, ending, and sign styles. `include_styles`
+keeps only matching styles. Filters apply only to ASS; other formats pass
+through. If filters leave no ASS dialogue, the error lists the available
+styles. See [Preprocessing](preprocessing.md) to cut timed clips from
+subtitles instead of sending them as text.
+
+### Inline quotes
+
+`quotes` is a list of plain strings or objects with optional `text`, `audio`,
+`work`, `episode`, and `timestamp` fields. Text entries are limited to 4096
+characters. Objects may carry source metadata useful for attribution and
+search as described under [Voice and audio quotes](#voice-and-audio-quotes).
+
+### Catalog audio mode
+
+`audio_mode` in a catalog content file can be `"voice"` (voice message,
+`.ogg`) or `"audio"` (audio card, `.mp3`). When omitted, the file extension
+selects the mode: `.ogg` is voice and `.mp3` is audio. `preprocess --audio-mode`
+selects the format when generating clips. `url_prefix` is a runtime setting on
+the service configuration, not a catalog field.
+
+## SQLite catalogs
 
 Large multi-series catalogs (tens or hundreds of thousands of quotes) use a
-SQLite `catalog.sqlite3` generated by [`preprocess`](preprocessing.md). You can
-pass `catalog.sqlite3` directly to `--config` (with `BOT_TOKEN` or `--token`
-for a single bot), reference it directly from `bots.toml`, or wrap it in a
-config file via `quotes_db` if you want single-bot overrides or extra inline
-quotes:
+SQLite database generated by [`preprocess`](preprocessing.md). Reference a
+`catalog.sqlite3` directly from a bot entry; no wrapper config file or
+`quotes_db` field is needed:
 
-```bash
-uv run subquote-bot --config anime/catalog.sqlite3 --check
-export BOT_TOKEN='replace-me'
-uv run subquote-bot --config anime/catalog.sqlite3
+```toml
+[bots.anime]
+catalog = "anime/catalog.sqlite3"
+token_env = "ANIME_BOT_TOKEN"
+page_size = 20
+url_prefix = "https://media.example.org/anime/"
+# upload_chat_id = -1001234567890
 ```
 
 Quotes stay in SQLite instead of RAM, using an FTS5 `trigram` index for fast
@@ -62,46 +155,20 @@ opens in WAL mode, adding new series via `preprocess` becomes searchable
 without restarting the bot. It is kept separate from `subquote-bot.sqlite3` so
 syncing an updated catalog never overwrites cached Telegram `file_id`s.
 
-### Text sources
+A bot's `catalog` is either an in-memory catalog content file or a SQLite
+catalog; the two backends are not mixed. Runtime overrides belong on the bot
+entry (or service top-level), so the same SQLite catalog can be reused by
+several bots with different display or upload settings. To add hand-written or
+plain-text quotes to a large catalog, include them in the `preprocess`
+manifest and rebuild the database.
 
-- `quotes_file`: path to a UTF-8 text file (a BOM is accepted) with one quote
-  per line. It can be combined with subtitles and inline `quotes`; file contents
-  come first. Each quote is limited to 4096 characters.
-- `quotes`: a list of plain strings or `{ text = "..." }` objects. Inline text
-  entries are also limited to 4096 characters. Objects may include optional
-  `work`, `episode`, and `timestamp` metadata as described under
-  [Voice and audio quotes](#voice-and-audio-quotes).
+Catalog management commands accept a catalog directory or a SQLite database
+file:
 
-### Subtitles and lyrics
-
-Configure `subtitles` in a catalog with one or more SRT, ASS, or LRC files.
-Each subtitle cue or lyric line becomes one quote in file order; timestamps are
-ignored when sending text-only quotes. Multiline cues are joined with spaces,
-formatting tags are removed, and empty cues, ASS comments, and drawings are
-skipped. LRC lines with the same timestamp, such as bilingual lyrics, are
-merged.
-
-Subtitle encoding is detected automatically (UTF-8, UTF-16, GB18030, Big5,
-Shift_JIS, and others). Override it with `subtitle_encoding` in the catalog, or
-with `--subtitle-encoding` for `preprocess`. Reading subtitles does not require
-FFmpeg.
-
-```toml
-subtitles = ["episode01.srt", "episode02.ass", "song.lrc"]
-# subtitle_encoding = "gb18030"
-# ASS style filters (case-insensitive globs)
-# exclude_styles = ["OP*", "ED*", "Screen*"]
+```bash
+uv run subquote-bot catalog stats --catalog config/anime
+uv run subquote-bot catalog verify --catalog config/anime/catalog.sqlite3
 ```
-
-ASS style filters use `include_styles` and `exclude_styles` in the catalog, or
-`--include-style` and `--exclude-style` with `preprocess`. Patterns are
-case-insensitive globs: `exclude_styles = ["OP*", "ED*", "Screen*"]` drops
-opening, ending, and sign styles. Filters apply only to ASS; other formats pass
-through. If filters leave no ASS dialogue, the error lists the available
-styles.
-
-See [Preprocessing](preprocessing.md) to cut timed clips from subtitles instead
-of sending them as text.
 
 ## Bot commands
 
@@ -109,8 +176,8 @@ The bot registers its slash commands automatically and answers them in private
 chats and in groups where it is a member. Inline mode remains the main way to
 search and send quotes; commands are convenience and inspection helpers:
 
-- `/start` — short introduction and inline usage examples.
-- `/help` — command reference and search tips.
+- `/start` — short introduction, inline usage examples, and repository link.
+- `/help` — command reference, search tips, and repository link.
 - `/stats` — total quotes, audio clips, sources, and a per-work breakdown (up to
   20 work groups are shown). Set `admin_ids` to restrict this command to
   specific Telegram user IDs; when omitted it is available to everyone.
@@ -121,7 +188,7 @@ search and send quotes; commands are convenience and inspection helpers:
   if an upload or send fails, the bot falls back to sending the quote text.
 - `/id` — show the current chat ID and your user ID. Send it in a private chat
   with the bot to obtain the chat ID for `upload_chat_id`.
-- `/version` — show the running subquote-bot version.
+- `/version` — show the running subquote-bot version and repository link.
 
 Commands are read-only and need no extra configuration. Replies follow the
 user's Telegram language code: Chinese for `zh-*` languages, and English by
@@ -129,60 +196,8 @@ default otherwise (including when no language is set). The command menu is
 published with Telegram's `setMyCommands` at startup for the default language
 (English) and `zh`; if those requests fail, the commands still work.
 
-`admin_ids = [123456789]` can be set in a catalog file or on an individual bot
-entry in `bots.toml`.
-
-## Multiple bots in one process
-
-A service configuration runs several bots in one process so they share the
-Python runtime and loaded libraries. It uses the same TOML, YAML, or JSON
-formats and has a top-level `bots` table keyed by bot name:
-
-```toml
-[bots.rain]
-catalog = "rain/catalog.sqlite3"
-token_env = "RAIN_BOT_TOKEN"
-
-[bots.night]
-catalog = "night/config.json"
-token = "replace-me"
-# upload_chat_id = -1001234567890
-# url_prefix = "https://media.example.org/night/"
-# page_size = 15
-# show_source_in_message = true
-# show_source_in_inline = true
-```
-
-In YAML or JSON the same structure is a `bots` mapping keyed by bot name.
-
-Each table key is the bot name used in logs and errors. Names must match
-`^[A-Za-z0-9._-]+$` and cannot be `.` or `..`. Each bot table has:
-
-- `catalog`: path to a catalog config file or directly to `catalog.sqlite3`,
-  relative to the service configuration. Paths inside the catalog still resolve
-  relative to that catalog's directory.
-- Exactly one of `token_env` (environment variable name) or `token` (literal
-  value). Prefer `token_env` so credentials stay out of configuration files.
-- Optional overrides: `upload_chat_id`, `admin_ids`, `url_prefix`, `page_size`,
-  `show_source_in_message`, and `show_source_in_inline` (useful when `catalog`
-  points directly at `catalog.sqlite3` with no wrapper config file).
-
-All bots in one service share a `subquote-bot.sqlite3` upload cache beside the
-service configuration file. Cache rows are keyed by Telegram bot ID, so each bot
-only uses its own `file_id`s.
-
-Run and check all bots from one file:
-
-```bash
-uv run subquote-bot --config bots.toml --check
-uv run subquote-bot --config bots.toml
-```
-
-The block above is a minimal example. All bots share one event loop and
-process, and each keeps its own catalog, upload cache, and Telegram client.
-When `--config` is a multi-bot file, single-bot options `--token` and
-`--upload-chat-id` cannot be combined with it. Offline `--check` validates every
-catalog and does not require `token_env` variables to be set.
+`admin_ids = [123456789]` can be set as a service top-level default or on an
+individual `[bots.<name>]` entry.
 
 ## Search and pagination
 
@@ -193,20 +208,26 @@ Matches keep their original catalog order and are paged as you scroll.
 
 An empty query returns a random group of `page_size` quotes with no duplicates
 within the page; triggering it again draws a new random group. `page_size`
-defaults to 10 and can be set from 1 to 50. For example,
-`@your_bot 雨 出发` matches quotes containing both `雨` and `出发`.
+defaults to 10 and can be set from 1 to 50 on the service configuration top
+level or on a bot entry. For example, `@your_bot 雨 出发` matches quotes
+containing both `雨` and `出发`.
 
 ## Voice and audio quotes
 
-Use an object with an `audio` field inside `quotes`. `audio_mode` can be
-`"voice"` (voice message, `.ogg`) or `"audio"` (audio card, `.mp3`) in the
-catalog; `preprocess --audio-mode` selects the format when generating clips.
-When no mode is configured, the file extension selects it: `.ogg` is voice and
-`.mp3` is audio.
+Use an object with an `audio` field inside `quotes` in a catalog content file:
 
 ```toml
-url_prefix = "https://media.example.org/clips/"
+# bots.toml
 upload_chat_id = -1001234567890
+url_prefix = "https://media.example.org/clips/"
+
+[bots.rain]
+catalog = "rain/catalog.toml"
+token_env = "RAIN_BOT_TOKEN"
+```
+
+```toml
+# rain/catalog.toml
 audio_mode = "voice"
 
 quotes = [
@@ -224,16 +245,17 @@ quotes = [
 ```
 
 `text` is used for search and as the message caption or inline title, up to 1024
-characters. If omitted, the filename without its extension is used.
+characters for audio entries. If omitted, the filename without its extension is
+used.
 
 Quote objects can also carry optional `work`, `episode`, and `timestamp`
 strings. They are included in search and shown in inline query results by
 default: text results use the description, voice results append the source to
 the title, and audio results use the performer field. Final sent text and
-captions omit the source by default; set `show_source_in_message = true` in the
-catalog to append a separate italic HTML line joined by ` · `, for example
-`<i>天气之子 · S01E02 · 00:12:34</i>`. Set `show_source_in_inline = false` to
-hide the source from inline results.
+captions omit the source by default; set `show_source_in_message = true` on the
+bot entry or service top level to append a separate italic HTML line joined by
+` · `, for example `<i>天气之子 · S01E02 · 00:12:34</i>`. Set
+`show_source_in_inline = false` to hide the source from inline results.
 
 Messages and captions use Telegram HTML parse mode, with quote text escaped as
 needed. The formatted plain text and metadata must fit within the
@@ -246,21 +268,23 @@ the catalog.
 | --- | --- |
 | Full HTTP(S) URL | Sent as a remote [voice](https://core.telegram.org/bots/api#inlinequeryresultvoice) (`.ogg`) or [audio](https://core.telegram.org/bots/api#inlinequeryresultaudio) (`.mp3`) result according to `audio_mode` |
 | Relative path with `url_prefix` | Joined under `url_prefix`; the example above resolves to `https://media.example.org/clips/天气/rain.ogg` |
-| Relative path without `url_prefix`, or absolute local path | Resolved relative to the catalog directory (relative paths only), uploaded lazily on first inline query with [sendVoice](https://core.telegram.org/bots/api#sendvoice) or [sendAudio](https://core.telegram.org/bots/api#sendaudio), then returned by cached `file_id` |
+| Relative path without `url_prefix`, or absolute local path | Resolved relative to the catalog configuration file directory (relative paths only), uploaded lazily on first inline query with [sendVoice](https://core.telegram.org/bots/api#sendvoice) or [sendAudio](https://core.telegram.org/bots/api#sendaudio), then returned by cached `file_id` |
 
 Remote URLs must be absolute `http://` or `https://` URLs reachable by Telegram
 and must point to the right format: OGG Opus for voice, MP3 for audio. URLs in
 inline results are visible to users, so do not include private credentials.
 `url_prefix` cannot contain a query or fragment, and relative audio paths must
-stay under it.
+stay under it. For SQLite catalogs, relative clip paths in `catalog.sqlite3`
+resolve against the database's directory (or under `url_prefix` when set).
 
 ### Local uploads
 
 Local audio requires `upload_chat_id`: a numeric chat ID or a channel username
-with posting permission, such as `"@my_channel"`. A private DM chat with the
-bot owner (after sending `/start` to the bot) is recommended for busy bots
-because Telegram allows a higher message rate in private chats than in groups
-or channels (~20 messages/minute).
+with posting permission, such as `"@my_channel"`. Set it as a service top-level
+default or on each bot entry. A private DM chat with the bot owner (after
+sending `/start` to the bot) is recommended for busy bots because Telegram
+allows a higher message rate in private chats than in groups or channels (~20
+messages/minute).
 
 Clips are **not** uploaded in bulk at startup. Instead, each local clip is
 uploaded lazily the first time an inline query rolls or matches it, with
@@ -276,31 +300,26 @@ selected mode. The resulting `file_id` is bound to the bot and can be reused in
 any other group or private chat. All users who can query the bot can search and
 send these quotes.
 
-Upload results are cached in `subquote-bot.sqlite3` beside the top-level
-`--config` file (separate from any catalog's `catalog.sqlite3`), so that
-directory must be writable. For a multi-bot service configuration all bots
-share the one cache file beside `bots.toml`, with rows keyed by Telegram bot
-ID. The same bot and file content digest reuse the cached upload (without
-re-reading the clip from disk for SQLite catalogs); audio mode also keys the
-cache by title and the inline source metadata when it is shown. To force a new
-upload, stop the bot and remove the cache file.
+Upload results are cached in `subquote-bot.sqlite3` beside the service
+configuration file (separate from any catalog's `catalog.sqlite3`), so that
+directory must be writable. For a service configuration all bots share the one
+cache file, with rows keyed by Telegram bot ID. The same bot and file content
+digest reuse the cached upload (without re-reading the clip from disk for SQLite
+catalogs); audio mode also keys the cache by title and the inline source
+metadata when it is shown. To force a new upload, stop the bot and remove the
+cache file. The service configuration owns all bots and their upload cache.
 
 ## Option precedence
 
-For a single bot loaded from a catalog:
-
-- Token: `--token` > `BOT_TOKEN`. Catalog files do not accept a token.
-- Upload chat: `--upload-chat-id` > `UPLOAD_CHAT_ID` > catalog
-  `upload_chat_id`.
-- Audio mode, style filters, subtitle encoding, `url_prefix`, and quote sources
-  come from the catalog. `preprocess` accepts its own subtitle, style, and audio
-  mode options when generating a catalog.
-
-For a multi-bot service configuration, each entry resolves `token` or
-`token_env`, and its optional `upload_chat_id` overrides its catalog. Single-bot
-CLI overrides (`--token`, `--upload-chat-id`) are rejected.
-
-`--check` validates the catalog, quotes, subtitles, and local clip paths and
-sizes offline without a token or upload chat ID. It does not contact Telegram
-or validate remote URLs, tokens, or audio codecs. For a multi-bot configuration
-it checks every catalog without requiring credential environment variables.
+- Tokens come only from each `[bots.<name>]` entry: exactly one of `token_env`
+  or `token`. There is no implicit `BOT_TOKEN` environment fallback and no CLI
+  token option.
+- Runtime settings resolve per bot: bot entry value > service top-level value >
+  built-in default. This applies to `upload_chat_id`, `admin_ids`, `url_prefix`,
+  `page_size`, `show_source_in_message`, and `show_source_in_inline`.
+- Quote sources, `subtitle_encoding`, ASS style filters, and catalog
+  `audio_mode` come from the catalog content file. `preprocess` accepts its own
+  subtitle, style, and audio mode options when generating a SQLite catalog.
+- `--check` validates the service configuration and every referenced catalog
+  offline. It does not require token environment variables, tokens, or upload
+  chat IDs, and it does not validate remote URLs or audio codecs.

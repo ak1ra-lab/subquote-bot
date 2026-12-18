@@ -12,7 +12,7 @@ Type `@your_bot` and a space in any Telegram chat to sample a random set of quot
 - Search Unicode text with case folding and NFC normalization; multi-term queries require all terms and paginate results.
 - Slice Opus voice clips (`.ogg`, default) or MP3 audio clips (`.mp3`) from local media with FFmpeg into sharded content-addressed clips and an incremental SQLite FTS5 `catalog.sqlite3`, with declarative `--manifest` builds, `styles` inspection, and lazy per-query Telegram uploads.
 - Inspect, verify, and export catalogs with `catalog stats`, `sources`, `verify`, `export` (JSON / JSONL / plain text), `remove`, and `gc`.
-- Use localized slash commands (`/start`, `/help`, `/stats`, `/works`, `/random`, `/id`, `/version`) with optional `admin_ids` access control for `/stats`.
+- Use localized slash commands (`/start`, `/help`, `/stats`, `/works`, `/random`, `/id`, `/version`), with the repository link in usage/version replies and optional `admin_ids` access control for `/stats`.
 - Run multiple bots in one process sharing a single runtime and upload cache, with content-only catalogs kept separate from credentials.
 
 ## Quick start
@@ -21,20 +21,25 @@ Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/). Create a bot with `/
 
 ```bash
 uv sync --locked
-cat > config.toml <<'EOF'
+cat > catalog.toml <<'EOF'
 quotes = [
     "It is raining outside again.",
     "One more stop and we reach the sea.",
 ]
 EOF
+cat > bots.toml <<'EOF'
+[bots.main]
+catalog = "catalog.toml"
+token_env = "BOT_TOKEN"
+EOF
 export BOT_TOKEN='replace-me'
-uv run subquote-bot --config config.toml
+uv run subquote-bot --config bots.toml
 ```
 
-Validate a catalog offline without credentials:
+Validate the service configuration and catalog offline without credentials:
 
 ```bash
-uv run subquote-bot --config config.toml --check
+uv run subquote-bot --config bots.toml --check
 ```
 
 ## Documentation
