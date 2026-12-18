@@ -2,9 +2,9 @@
 
 ## 环境要求与用法
 
-`preprocess` 会为每条有效字幕切出一个语音或音频文件，并生成基于 SQLite 的语录目录（包含 `catalog.sqlite3` 以及分桶存放在 `clips/` 下的切片文件）。它支持同时传入一个或多个 `.srt`、`.ass`、`.lrc` 文件或目录（自动递归扫描），也支持通过声明式 `--manifest` 配置文件批量构建，并且可以对同一个 `--output` 目录**反复执行**以增量追加新番或更新已有剧集。需要 PATH 中有 FFmpeg；语音条模式需要 `libopus`，音频卡片模式需要 `libmp3lame`。
+`preprocess` 会为每条有效字幕切出一个语音或音频文件，并生成基于 SQLite 的语录目录（包含 `catalog.sqlite3` 以及分桶存放在 `clips/` 下的切片文件）。它支持同时传入一个或多个 `.srt`、`.ass`、`.lrc` 文件或目录（自动递归扫描），也支持通过声明式 `--manifest` 配置文件批量构建，并且可以对同一个 `--output` 目录**反复执行**以增量追加新番或更新已有剧集。manifest 还支持 `quote_files` 纯文本来源，以无时间戳、无音频的方式导入 SQLite。需要提取切片时 PATH 中需要 FFmpeg；语音条模式需要 `libopus`，音频卡片模式需要 `libmp3lame`。
 
-预处理完全离线：不会发送 Telegram 消息，生成的目录文件只包含语录和媒体设置（不含 token、上传聊天 ID 或 URL 前缀）。单机器人可直接配合 `BOT_TOKEN` 或 `--token` 使用该目录，也可以在多机器人服务配置中引用它。
+预处理完全离线：不会发送 Telegram 消息，生成的目录文件只包含语录和媒体设置（不含 token、上传聊天 ID 或 URL 前缀）。在服务配置的 `[bots.<name>]` 条目中引用生成的 `catalog.sqlite3`（设置 `catalog = "config/anime/catalog.sqlite3"` 并提供 `token` 或 `token_env`），详见[配置](configuration.md)。
 
 ```bash
 # 自动递归扫描目录中的字幕并匹配同目录媒体，输出 .ogg 语音条
@@ -36,8 +36,17 @@ uv run subquote-bot preprocess \
 uv run subquote-bot preprocess \
   --manifest manifest.toml \
   --prune
+```
 
-uv run subquote-bot --config config/anime/catalog.sqlite3 --check
+```toml
+# bots.toml
+[bots.anime]
+catalog = "config/anime/catalog.sqlite3"
+token_env = "ANIME_BOT_TOKEN"
+```
+
+```bash
+uv run subquote-bot --config bots.toml --check
 ```
 
 命令每处理 50 个切片会输出一次进度，完成后打印 `Wrote <catalog.sqlite3>`。每个字幕文件按独立 SQLite 事务提交，批量处理数十上百部番剧时支持断点续跑；如果全新目录在尚未提交任何字幕前失败，会自动清理新建目录，不留残缺文件。
@@ -57,14 +66,14 @@ config/anime/
 
 - 切片使用 `ffmpeg -bitexact` 确定性编码并计算 SHA-256，按哈希前两位分桶保存到 `clips/<hash[:2]>/<hash>.<ext>`（256 个子目录），避免单目录文件过多；内容相同的片段自动去重，彻底消除顺序编号覆盖问题。
 - `catalog.sqlite3` 中的每条语录都记录台词、来源信息、起止时间、相对路径、SHA-256 摘要和音频模式，同一目录可自由混合 `.ogg` 语音条、`.mp3` 音频卡片与纯文本剧集。
-- `catalog.sqlite3` 可以直接传给 `--config`（单机器人需同时提供 `BOT_TOKEN` 或 `--token`），或在 `bots.toml` 的 `[bots.<name>]` 中直接引用，无需额外套一层 `config.json`。如果单机器人需要自定义 `page_size`、`url_prefix`、`show_source_*`，可以按需手写一个小配置（`quotes_db = "catalog.sqlite3"`）；多机器人则可直接在 `bots.toml` 的机器人条目上覆盖这些选项。
+- `catalog.sqlite3` 直接在服务配置的 `[bots.<name>]` 条目中引用（`catalog = "config/anime/catalog.sqlite3"`）。`page_size`、`url_prefix`、`show_source_*`、`upload_chat_id`、`admin_ids` 等运行时设置写在机器人条目或服务配置顶层，不再需要包装配置。
 
 生成的每条语录会携带来源信息：
 
 - `work` 与 `episode`：使用 [Guessit](https://github.com/guessit-io/guessit) 从匹配到的媒体文件名归一化得到；没有匹配媒体时回退到字幕文件名。可通过 `--work NAME` 手动覆盖识别出的作品名。
 - `timestamp`：该句台词的起始时间，格式为 `HH:MM:SS`。
 
-生成的来源信息默认显示在 inline 搜索结果中，最终发送的正文和消息说明默认不显示。可在 `bots.toml`（或可选目录配置文件）中设置 `show_source_in_message = true`，以 ` · ` 分隔在台词下方追加一行斜体 HTML 署名；设置 `show_source_in_inline = false` 可隐藏在 inline 结果中的来源。纯文本始终用于搜索：
+生成的来源信息默认显示在 inline 搜索结果中，最终发送的正文和消息说明默认不显示。可在机器人条目或服务配置顶层设置 `show_source_in_message = true`，以 ` · ` 分隔在台词下方追加一行斜体 HTML 署名；设置 `show_source_in_inline = false` 可隐藏在 inline 结果中的来源。纯文本始终用于搜索：
 
 ```text
 Le café est ouvert.
@@ -107,9 +116,20 @@ subtitles = ["subs/series-c/ep01.ass", "subs/series-c/ep02.ass"]
 include_styles = [] # 显式覆盖顶层默认值，保留全部样式
 ```
 
-清单中相对路径的 `output`、`subtitles` 和 `media` 均相对于清单文件所在目录解析。命令行传入 `--output` 可覆盖清单中的 `output`；搭配 `--prune` 会删除 `catalog.sqlite3` 中不在本次运行范围内的旧来源。
+每个 `[[sources]]` 条目必须且只能指定 `subtitles` 或 `quote_files` 之一：
 
-清单中的 `output`、`subtitles`、`media`（字符串和列表形式）以及命令行路径参数（如 `--manifest`、`--output`、`--subtitles`、`--media` 等）均支持 `~` 与 `~user` 路径展开。清单中的相对路径仍相对于清单文件所在目录解析，命令行相对路径仍相对于当前工作目录解析；不支持也不需要展开 `$VAR` 环境变量。路径缺失时报错会显示展开后的实际路径，便于排查。
+- `subtitles`：字幕/歌词文件或目录，目录递归扫描 `.srt`、`.ass`、`.lrc`，可搭配 `media` 提取音频切片。
+- `quote_files`：纯文本文件或目录，目录递归扫描 `.txt`，一行一句、跳过空行，使用与语录目录 `quote_files` 相同的 UTF-8/BOM、首尾空白裁剪和 4096 字符限制。每个文本文件作为独立纯文本来源写入，`work` 会应用于其中的语录；不能与 `media`、时间戳/音频、`subtitle_encoding`、ASS 样式过滤、语言过滤、路径过滤或音轨/音频模式选项同用。
+
+```toml
+[[sources]]
+quote_files = "quotes/" # 递归扫描 .txt 文件
+work = "纯文本"
+```
+
+清单中相对路径的 `output`、`subtitles`、`quote_files` 和 `media` 均相对于清单文件所在目录解析。命令行传入 `--output` 可覆盖清单中的 `output`；搭配 `--prune` 会删除 `catalog.sqlite3` 中不在本次运行范围内的旧来源。直接使用 `preprocess --subtitles` 仍只处理字幕输入；纯文本来源请使用 manifest。
+
+清单中的 `output`、`subtitles`、`quote_files`、`media`（字符串和列表形式）以及命令行路径参数（如 `--manifest`、`--output`、`--subtitles`、`--media` 等）均支持 `~` 与 `~user` 路径展开。清单中的相对路径仍相对于清单文件所在目录解析，命令行相对路径仍相对于当前工作目录解析；不支持也不需要展开 `$VAR` 环境变量。路径缺失时报错会显示展开后的实际路径，便于排查。
 
 ### 字幕路径筛选
 
@@ -214,7 +234,7 @@ include_languages = [] # 对该来源清空顶层筛选
 
 ## 增量追加与重复执行
 
-`catalog.sqlite3` 会按经 Unicode 规范化的字幕文件名（`subtitle_name`）记录每集字幕的 SHA-256、媒体快速指纹以及预处理参数：
+`catalog.sqlite3` 会按经 Unicode 规范化的来源文件名（`subtitle_name` 也保存文本文件名）记录每个来源文件的 SHA-256、媒体快速指纹以及预处理参数：
 
 - **字幕、媒体与参数均未变化**：直接跳过该集，不调用 FFmpeg；即使把字幕移动到其他父目录也不会重复导入。
 - **仅修改字幕文本、ASS 样式过滤、路径筛选、语言筛选或 `--work`**（媒体、音轨和音频模式未变）：按 `(start, end)` 时间段直接复用磁盘已有切片，跳过 FFmpeg，仅在单事务内原子替换该集语录。`include_paths`、`exclude_paths`、`include_languages`、`exclude_languages` 与 `language_detection` 都会计入参数哈希。
@@ -225,7 +245,7 @@ include_languages = [] # 对该来源清空顶层筛选
 
 ## 管理大型目录
 
-可使用 `subquote-bot catalog` 查看统计、删除指定番剧或清理孤儿切片。`--catalog` 可直接传入目录路径、`config.json` 或 `catalog.sqlite3`：
+可使用 `subquote-bot catalog` 查看统计、删除指定番剧或清理孤儿切片。`--catalog` 可直接传入目录路径或 `catalog.sqlite3`：
 
 ```bash
 # 按作品汇总剧集数、语录数和音频数
@@ -285,11 +305,19 @@ uv run subquote-bot catalog gc --catalog config/anime --vacuum
 
 目录中始终保存相对于 `catalog.sqlite3` 的路径（如 `clips/ab/<sha256>.ogg`），整个目录可直接打包、`rsync` 同步或挂载到容器中。纯文本预处理同样写入 `catalog.sqlite3`，不创建 `clips/` 目录。
 
-本地切片运行时需要上传聊天。单机器人可在启动时通过 `--upload-chat-id` 或环境变量 `UPLOAD_CHAT_ID` 传入（优先级：`--upload-chat-id` > `UPLOAD_CHAT_ID` > 配置中的 `upload_chat_id`），多机器人服务配置则在机器人条目上设置 `upload_chat_id`。**机器人启动时不会全量上传切片**，而是在某条语录首次被 inline 查询抽中或搜中时按需惰性上传，并将 Telegram `file_id` 缓存在 `subquote-bot.sqlite3` 中；聊天建议和缓存行为见[配置](configuration.md)中的本地上传部分。
+本地切片运行时需要上传聊天。可在服务配置顶层设置 `upload_chat_id` 默认值，也可在机器人条目上覆盖。**机器人启动时不会全量上传切片**，而是在某条语录首次被 inline 查询抽中或搜中时按需惰性上传，并将 Telegram `file_id` 缓存在 `subquote-bot.sqlite3` 中；聊天建议和缓存行为见[配置](configuration.md)中的本地上传部分。
 
-```bash
-export BOT_TOKEN='换成你的 token'
-uv run subquote-bot --config config/anime/catalog.sqlite3 --upload-chat-id -1001234567890
+```toml
+# bots.toml
+upload_chat_id = -1001234567890
+
+[bots.anime]
+catalog = "config/anime/catalog.sqlite3"
+token_env = "ANIME_BOT_TOKEN"
 ```
 
-如需自行托管切片，后续在 `bots.toml` 对应机器人条目中（或在引用 `quotes_db = "catalog.sqlite3"` 的配置文件中）加上 `url_prefix = "https://media.example.org/anime/"` 即可。`clips/ab/<sha256>.ogg` 会解析为 `https://media.example.org/anime/clips/ab/<sha256>.ogg`（基于内容哈希，天然适合 CDN 长缓存）。将 `clips/` 发布到该地址下，`catalog.sqlite3` 保留在本地即可。
+```bash
+uv run subquote-bot --config bots.toml
+```
+
+如需自行托管切片，后续在机器人条目或服务配置顶层加上 `url_prefix = "https://media.example.org/anime/"` 即可。`clips/ab/<sha256>.ogg` 会解析为 `https://media.example.org/anime/clips/ab/<sha256>.ogg`（基于内容哈希，天然适合 CDN 长缓存）。将 `clips/` 发布到该地址下，`catalog.sqlite3` 保留在本地即可。

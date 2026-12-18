@@ -7,13 +7,16 @@ populates a SQLite-backed catalog directory (`catalog.sqlite3` and sharded clip
 files under `clips/`). It accepts one or more `.srt`, `.ass`, or `.lrc` files
 or directories (searched recursively), or a declarative `--manifest` file, and
 you can run it repeatedly against the same `--output` directory to append new
-series or update existing episodes. FFmpeg must be on `PATH`; voice mode needs
-`libopus` and audio mode needs `libmp3lame`.
+series or update existing episodes. Manifests can also ingest plain text quote
+files (`quote_files`) as text-only SQLite sources without timestamps or audio.
+FFmpeg must be on `PATH` when extracting clips; voice mode needs `libopus` and
+audio mode needs `libmp3lame`.
 
 Preprocessing is fully offline: it never sends Telegram messages, and generated
 catalogs contain only quote and media settings (no tokens, upload chat IDs, or
-URL prefixes). Use the catalog directly with `BOT_TOKEN` or `--token` for a
-single bot, or reference it from a multi-bot service configuration.
+URL prefixes). Reference a generated `catalog.sqlite3` from a bot entry in a
+service configuration (`catalog = "config/anime/catalog.sqlite3"` plus `token`
+or `token_env`); see [Configuration](configuration.md#service-configuration).
 
 ```bash
 # Auto-match media beside each subtitle (files or directories, recursively)
@@ -45,8 +48,17 @@ uv run subquote-bot preprocess \
 uv run subquote-bot preprocess \
   --manifest manifest.toml \
   --prune
+```
 
-uv run subquote-bot --config config/anime/catalog.sqlite3 --check
+```toml
+# bots.toml
+[bots.anime]
+catalog = "config/anime/catalog.sqlite3"
+token_env = "ANIME_BOT_TOKEN"
+```
+
+```bash
+uv run subquote-bot --config bots.toml --check
 ```
 
 The command logs progress every 50 clips and prints `Wrote <catalog.sqlite3>`
@@ -75,12 +87,11 @@ config/anime/
 - Each quote row in `catalog.sqlite3` stores its text, source metadata,
   timestamp range, relative clip path, SHA-256 digest, and audio mode. A single
   catalog can freely mix voice clips, MP3 audio clips, and text-only episodes.
-- `catalog.sqlite3` can be passed directly to `--config` (with `BOT_TOKEN` or
-  `--token` for a single bot) or referenced directly from `[bots.<name>]` in
-  `bots.toml`. If you need custom single-bot settings (`page_size`,
-  `url_prefix`, `show_source_*`), add a small `config.toml` / `config.json`
-  with `quotes_db = "catalog.sqlite3"`—or set those overrides directly on the
-  bot entry in `bots.toml`.
+- `catalog.sqlite3` is referenced directly from a `[bots.<name>]` entry in a
+  service configuration (`catalog = "config/anime/catalog.sqlite3"`). Custom
+  runtime settings (`page_size`, `url_prefix`, `show_source_*`,
+  `upload_chat_id`, `admin_ids`) are set on the bot entry or service top level;
+  no wrapper config file is needed.
 
 Each generated entry carries source metadata:
 
@@ -91,8 +102,8 @@ Each generated entry carries source metadata:
 
 Generated metadata is shown in inline search results by default, while final
 sent text and captions omit it by default. Set `show_source_in_message = true`
-in `bots.toml` (or an optional catalog config file) to append the attribution
-below the quote as one compact italic HTML line separated by ` · `, and set
+on the bot entry or service top level to append the attribution below the
+quote as one compact italic HTML line separated by ` · `, and set
 `show_source_in_inline = false` to hide it from inline results. The plain text
 is always used for search:
 
@@ -146,13 +157,33 @@ subtitles = ["subs/series-c/ep01.ass", "subs/series-c/ep02.ass"]
 include_styles = [] # override top-level default to keep all styles
 ```
 
-Relative `output`, `subtitles`, and `media` paths resolve against the
-manifest's directory. CLI `--output` overrides `output` from the manifest, and
-`--prune` removes any sources already in `catalog.sqlite3` that are no longer
-present in the current run.
+Each `[[sources]]` entry must specify exactly one of `subtitles` or
+`quote_files`:
 
-`~` and `~user` paths are expanded in manifests (`output`, `subtitles`, and
-`media`, as strings or lists) and in CLI path arguments such as `--manifest`,
+- `subtitles`: subtitle/lyric file(s) or a directory recursively scanned for
+  `.srt`, `.ass`, and `.lrc`, optionally paired with `media` for audio clips.
+- `quote_files`: plain text file(s) or a directory recursively scanned for
+  `.txt`, one quote per non-empty line, using the same UTF-8/BOM, whitespace
+  trimming, blank-line skipping, and 4096-character limits as catalog
+  `quote_files`. Each text file becomes its own text-only source; `work` is
+  applied to its quotes, while timestamps, audio, `media`, subtitle encoding,
+  ASS style filters, language filters, path filters, and audio track/mode
+  options cannot be used with `quote_files`.
+
+```toml
+[[sources]]
+quote_files = "quotes/" # recursively scan .txt files
+work = "Plain Quotes"
+```
+
+Relative `output`, `subtitles`, `quote_files`, and `media` paths resolve against
+the manifest's directory. CLI `--output` overrides `output` from the manifest,
+and `--prune` removes any sources already in `catalog.sqlite3` that are no
+longer present in the current run. Direct `preprocess --subtitles` remains for
+subtitle inputs; use a manifest for plain text sources.
+
+`~` and `~user` paths are expanded in manifests (`output`, `subtitles`,
+`quote_files`, and `media`, as strings or lists) and in CLI path arguments such as `--manifest`,
 `--output`, `--subtitles`, and `--media`. Relative manifest paths still resolve
 against the manifest's directory and relative CLI paths against the current
 working directory; environment variables like `$VAR` are not expanded. Missing
@@ -333,9 +364,9 @@ semantics as manifest fields and cannot be combined with `--manifest`.
 
 ## Incremental updates and re-running
 
-`catalog.sqlite3` tracks each ingested subtitle file by its Unicode-normalized
-filename (`subtitle_name`) together with its subtitle SHA-256, a fast media
-fingerprint, and preprocessing options:
+`catalog.sqlite3` tracks each ingested source file by its Unicode-normalized
+filename (`subtitle_name` also stores text filenames) together with its file
+SHA-256, a fast media fingerprint, and preprocessing options:
 
 - **Unchanged subtitles**: skipped immediately with zero FFmpeg calls, even if
   the subtitle file was moved to a different parent directory.
@@ -356,7 +387,7 @@ fingerprint, and preprocessing options:
 ## Managing large catalogs
 
 Use `subquote-bot catalog` to inspect or clean up a SQLite catalog. `--catalog`
-accepts the catalog directory, its `config.json`, or `catalog.sqlite3` directly:
+accepts the catalog directory or its `catalog.sqlite3` directly:
 
 ```bash
 # Show per-work source, quote, and audio counts
@@ -450,23 +481,28 @@ directory is portable and can be moved, `rsync`'d, or mounted into a container.
 Text-only runs still populate `catalog.sqlite3` without creating a `clips/`
 directory.
 
-Local clips need an upload chat at runtime. Pass it when starting a single bot
-via `--upload-chat-id` or `UPLOAD_CHAT_ID` (precedence: `--upload-chat-id` >
-`UPLOAD_CHAT_ID` > catalog `upload_chat_id`), or set `upload_chat_id` on the
-bot entry in a multi-bot `bots.toml`. Startup does not upload clips upfront;
-each local clip is uploaded lazily the first time an inline query returns it
-and its Telegram `file_id` is cached in `subquote-bot.sqlite3`. See
+Local clips need an upload chat at runtime. Set `upload_chat_id` as a service
+top-level default or on a bot entry in the service configuration; local clips
+are uploaded lazily the first time an inline query returns them and their
+Telegram `file_id` is cached in `subquote-bot.sqlite3`. See
 [Local uploads](configuration.md#local-uploads) for chat recommendations and
 cache details.
 
+```toml
+# bots.toml
+upload_chat_id = -1001234567890
+
+[bots.anime]
+catalog = "config/anime/catalog.sqlite3"
+token_env = "ANIME_BOT_TOKEN"
+```
+
 ```bash
-export BOT_TOKEN='replace-me'
-uv run subquote-bot --config config/anime/catalog.sqlite3 --upload-chat-id -1001234567890
+uv run subquote-bot --config bots.toml
 ```
 
 To host clips yourself later, set `url_prefix = "https://media.example.org/anime/"`
-on the bot entry in `bots.toml` (or in a small catalog config referencing
-`quotes_db = "catalog.sqlite3"`). Entries such as `clips/ab/<sha256>.ogg` then
+on the bot entry or service top level. Entries such as `clips/ab/<sha256>.ogg` then
 resolve to `https://media.example.org/anime/clips/ab/<sha256>.ogg`
 (content-addressed and immutable for CDN caching). Publish `clips/` under that
 URL and keep `catalog.sqlite3` local.
