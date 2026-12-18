@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-18
+
 ### Added
 
 - Repository links in `/start`, `/help`, and `/version` replies.
@@ -175,7 +177,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Offline `--check` validation, Docker Compose setup, and bilingual English and
   Simplified Chinese documentation.
 
-[Unreleased]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ak1ra-lab/subquote-bot/compare/v0.2.0...v0.3.0
