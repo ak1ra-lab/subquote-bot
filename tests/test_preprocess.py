@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from subquote_bot import preprocess as preprocess_module
 from subquote_bot.bot import build_application
@@ -23,6 +24,7 @@ from subquote_bot.config import (
     load_bot_configs,
 )
 from subquote_bot.preprocess import (
+    ManifestSource,
     _params_hash,
     match_media,
     preprocess,
@@ -32,6 +34,7 @@ from subquote_bot.preprocess import (
 from subquote_bot.store import (
     CATALOG_DB_FILENAME,
     connect_catalog_db,
+    export_catalog_sources,
     open_quote_store,
 )
 
@@ -1509,3 +1512,119 @@ def test_params_hash_changes_with_path_configuration():
         _params_hash(**base, exclude_paths=["Preview/*"]),
     }
     assert len(hashes) == 3
+
+
+def test_preprocess_manifest_quote_files_rglob_incremental_and_prune(tmp_path: Path):
+    quotes_dir = tmp_path / "quotes" / "show-a"
+    (quotes_dir / "nested").mkdir(parents=True)
+    (quotes_dir / "ep1.txt").write_text(
+        "\ufeff 等雨停了，我们就出发。 \n\n窗外又下雨了。\n等雨停了，我们就出发。\n",
+        encoding="utf-8",
+    )
+    (quotes_dir / "nested" / "ep2.txt").write_text(
+        "你听，风把夏天吹回来了。\n", encoding="utf-8"
+    )
+    manifest = tmp_path / "manifest.toml"
+    manifest.write_text(
+        'output = "out"\n\n'
+        "[[sources]]\n"
+        'quote_files = "quotes/show-a"\n'
+        'work = "纯文本"\n',
+        encoding="utf-8",
+    )
+
+    db_path = preprocess_manifest(manifest=manifest)
+    assert db_path == (tmp_path / "out" / CATALOG_DB_FILENAME).resolve()
+    assert not (tmp_path / "out" / "clips").exists()
+
+    with closing(connect_catalog_db(db_path, read_only=True)) as conn:
+        sources = export_catalog_sources(conn)
+    assert [source.subtitle_name for source in sources] == [
+        "ep1.txt",
+        "ep2.txt",
+    ]
+    assert all(source.work == "纯文本" for source in sources)
+    assert all(source.media_name is None for source in sources)
+    assert [q.text for q in sources[0].quotes] == [
+        "等雨停了，我们就出发。",
+        "窗外又下雨了。",
+    ]
+    assert [q.text for q in sources[1].quotes] == ["你听，风把夏天吹回来了。"]
+    for source in sources:
+        for quote in source.quotes:
+            assert quote.timestamp is None
+            assert quote.start_ms is None
+            assert quote.end_ms is None
+            assert quote.audio_path is None
+
+    # Editing a text file and dropping another source with --prune updates in place.
+    (quotes_dir / "ep1.txt").write_text("更新后的台词\n", encoding="utf-8")
+    (quotes_dir / "nested" / "ep2.txt").unlink()
+    preprocess_manifest(manifest=manifest, prune=True)
+    with closing(connect_catalog_db(db_path, read_only=True)) as conn:
+        updated = export_catalog_sources(conn)
+    assert [source.subtitle_name for source in updated] == ["ep1.txt"]
+    assert [quote.text for quote in updated[0].quotes] == ["更新后的台词"]
+
+
+def test_preprocess_manifest_quote_files_mixed_with_subtitles(tmp_path: Path):
+    subtitle = write_srt_subtitle(tmp_path / "subs" / "ep01.srt", "字幕台词")
+    quotes_file = tmp_path / "quotes" / "plain.txt"
+    quotes_file.parent.mkdir()
+    quotes_file.write_text("文本台词\n", encoding="utf-8")
+    manifest = tmp_path / "manifest.toml"
+    manifest.write_text(
+        'output = "out"\n\n'
+        "[[sources]]\n"
+        'subtitles = "subs"\n'
+        'work = "字幕作品"\n\n'
+        "[[sources]]\n"
+        'quote_files = ["quotes/plain.txt"]\n'
+        'work = "文本作品"\n',
+        encoding="utf-8",
+    )
+    db_path = preprocess_manifest(manifest=manifest)
+    with closing(connect_catalog_db(db_path, read_only=True)) as conn:
+        sources = export_catalog_sources(conn)
+    assert [source.subtitle_name for source in sources] == [
+        "ep01.srt",
+        "plain.txt",
+    ]
+    assert [quote.text for source in sources for quote in source.quotes] == [
+        "字幕台词",
+        "文本台词",
+    ]
+    assert subtitle.is_file()
+
+
+def test_preprocess_manifest_quote_files_validation_and_duplicates(tmp_path: Path):
+    with pytest.raises(ValidationError, match="exactly one"):
+        ManifestSource.model_validate({})
+    with pytest.raises(ValidationError, match="exactly one"):
+        ManifestSource.model_validate(
+            {"subtitles": "subs", "quote_files": "quotes.txt"}
+        )
+    with pytest.raises(ValidationError, match="quote_files must not be empty"):
+        ManifestSource.model_validate({"quote_files": []})
+    with pytest.raises(ValidationError, match="cannot be used with quote_files"):
+        ManifestSource.model_validate(
+            {"quote_files": "quotes.txt", "media": "video.mkv"}
+        )
+    with pytest.raises(ValidationError, match="cannot be used with quote_files"):
+        ManifestSource.model_validate(
+            {"quote_files": "quotes.txt", "include_styles": ["Default"]}
+        )
+
+    a = tmp_path / "a" / "same.txt"
+    b = tmp_path / "b" / "same.txt"
+    a.parent.mkdir()
+    b.parent.mkdir()
+    a.write_text("甲\n", encoding="utf-8")
+    b.write_text("乙\n", encoding="utf-8")
+    manifest = tmp_path / "manifest.toml"
+    manifest.write_text(
+        'output = "out"\n\n[[sources]]\nquote_files = ["a/same.txt", "b/same.txt"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate quote filename"):
+        preprocess_manifest(manifest=manifest)
